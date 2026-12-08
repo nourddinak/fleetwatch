@@ -100,7 +100,10 @@ func clearSessionCookie(w http.ResponseWriter) {
 }
 
 func (s *server) login(w http.ResponseWriter, r *http.Request) {
-	var in struct{ Username, Password string }
+	var in struct {
+		Username, Password string
+		Remember           bool // "keep me signed in for 30 days"
+	}
 	if !decode(w, r, &in) {
 		return
 	}
@@ -114,12 +117,18 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	if in.Remember {
+		if err := s.Auth.Remember(token); err != nil {
+			fail(w, err)
+			return
+		}
+	}
 	if pending {
 		setSessionCookie(w, token, 5*time.Minute)
 		writeJSON(w, http.StatusOK, map[string]string{"status": "2fa"})
 		return
 	}
-	setSessionCookie(w, token, auth.SessionMaxAge)
+	setSessionCookie(w, token, s.Auth.ExpiresIn(token))
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
@@ -136,7 +145,7 @@ func (s *server) verify2FA(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	setSessionCookie(w, token, auth.SessionMaxAge)
+	setSessionCookie(w, token, s.Auth.ExpiresIn(token))
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 

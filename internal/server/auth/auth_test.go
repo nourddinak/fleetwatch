@@ -375,3 +375,26 @@ func TestLoginExternal(t *testing.T) {
 		t.Fatal("an unknown member signed in")
 	}
 }
+
+func TestRememberSession(t *testing.T) {
+	s, c := newService(t)
+	plain, _, _ := s.Login(cl, "admin", "admin-password-1")
+	kept, _, _ := s.Login(cl, "admin", "admin-password-1")
+	if err := s.Remember(kept); err != nil {
+		t.Fatal(err)
+	}
+	if d := s.ExpiresIn(kept); d < 29*24*time.Hour {
+		t.Fatalf("remembered session lives %v", d)
+	}
+	c.t = c.t.Add(3 * time.Hour) // past the 60-minute idle timeout
+	if _, err := s.Authenticate(plain); err == nil {
+		t.Fatal("plain session survived the idle timeout")
+	}
+	if _, err := s.Authenticate(kept); err != nil {
+		t.Fatalf("remembered session ended: %v", err)
+	}
+	c.t = c.t.Add(30 * 24 * time.Hour)
+	if _, err := s.Authenticate(kept); err == nil {
+		t.Fatal("remembered session outlived 30 days")
+	}
+}

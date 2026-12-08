@@ -25,6 +25,7 @@ export function Login() {
   const [u, setU] = useState("");
   const [p, setP] = useState("");
   const [show, setShow] = useState(false);
+  const [remember, setRemember] = useState(false);
   const [params] = useSearchParams();
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
@@ -44,7 +45,7 @@ export function Login() {
     e.preventDefault();
     setErr("");
     setBusy(true);
-    const r = await login(u, p);
+    const r = await login(u, p, remember);
     setBusy(false);
     if (!r.ok) {
       setErr(r.error ?? "Login failed");
@@ -70,6 +71,10 @@ export function Login() {
             </button>
           </div>
         </Field>
+        <label className="flex cursor-pointer items-center gap-2 text-sm text-muted">
+          <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} className="h-4 w-4 accent-current" />
+          Keep me signed in for 30 days
+        </label>
         {err && <div role="alert" className="flex items-center gap-2 rounded-2xl bg-crit-soft px-4 py-2.5 text-sm text-crit"><AlertTriangle size={15} className="shrink-0" />{err}</div>}
         <Button type="submit" className="w-full" disabled={busy}>
           {busy ? <Spinner /> : <LogIn size={15} />} Sign in

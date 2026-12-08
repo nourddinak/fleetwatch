@@ -23,9 +23,10 @@ import (
 )
 
 const (
-	SessionMaxAge   = 7 * 24 * time.Hour // absolute lifetime of a signed-in session
-	pendingMaxAge   = 5 * time.Minute    // time allowed between password and TOTP steps
-	touchEvery      = time.Minute        // last_seen_at write throttle
+	SessionMaxAge   = 7 * 24 * time.Hour  // absolute lifetime of a signed-in session
+	RememberMaxAge  = 30 * 24 * time.Hour // "keep me signed in": lifetime, and no idle timeout
+	pendingMaxAge   = 5 * time.Minute     // time allowed between password and TOTP steps
+	touchEvery      = time.Minute         // last_seen_at write throttle
 	recoveryCodeCnt = 10
 	totpAD          = "admin.totp"
 )
@@ -80,6 +81,7 @@ type Client struct{ IP, UserAgent string }
 type Session struct {
 	ID         string `json:"id"`
 	MFAPending bool   `json:"-"`
+	Remember   bool   `json:"remember"` // kept signed in for 30 days, no idle timeout
 	CreatedAt  int64  `json:"createdAt"`
 	LastSeenAt int64  `json:"lastActive"`
 	ExpiresAt  int64  `json:"expiresAt"`
@@ -319,6 +321,9 @@ func (s *Service) Verify2FA(c Client, pendingToken, code string, recovery bool) 
 		}
 	}
 	token, full, err := s.createSession(c, false, sess.MemberID)
+	if err == nil && sess.Remember {
+		err = s.Remember(token)
+	}
 	if err == nil {
 		audit.Record(s.db, audit.Event{Action: "login", OK: true, IP: c.IP, UserAgent: c.UserAgent, Detail: "password + " + method})
 		s.signedIn(c, sess.MemberID, full.ID)
@@ -486,8 +491,8 @@ func (s *Service) lookup(token string) (Session, error) {
 		return Session{}, ErrNoSession
 	}
 	var sess Session
-	err := s.db.QueryRow(`SELECT id, mfa_pending, created_at, last_seen_at, expires_at, ip, user_agent, member_id FROM sessions WHERE token_hash = ?`, hashToken(token)).
-		Scan(&sess.ID, &sess.MFAPending, &sess.CreatedAt, &sess.LastSeenAt, &sess.ExpiresAt, &sess.IP, &sess.UserAgent, &sess.MemberID)
+	err := s.db.QueryRow(`SELECT id, mfa_pending, created_at, last_seen_at, expires_at, ip, user_agent, member_id, remember FROM sessions WHERE token_hash = ?`, hashToken(token)).
+		Scan(&sess.ID, &sess.MFAPending, &sess.CreatedAt, &sess.LastSeenAt, &sess.ExpiresAt, &sess.IP, &sess.UserAgent, &sess.MemberID, &sess.Remember)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Session{}, ErrNoSession
 	}
@@ -496,7 +501,7 @@ func (s *Service) lookup(token string) (Session, error) {
 	}
 	now := s.Now().UnixMilli()
 	idle := int64(s.Security().SessionTimeoutMin) * 60_000
-	if now >= sess.ExpiresAt || (!sess.MFAPending && now-sess.LastSeenAt >= idle) {
+	if now >= sess.ExpiresAt || (!sess.MFAPending && !sess.Remember && now-sess.LastSeenAt >= idle) {
 		s.db.Exec(`DELETE FROM sessions WHERE id = ?`, sess.ID)
 		return Session{}, ErrNoSession
 	}
@@ -527,13 +532,31 @@ func (s *Service) Authenticate(token string) (Session, error) {
 	return sess, nil
 }
 
+// Remember keeps the session of token signed in for RememberMaxAge without an idle
+// timeout ("keep me signed in for 30 days"). A pending 2FA session keeps its short life
+// and passes the choice on to the session Verify2FA creates.
+func (s *Service) Remember(token string) error {
+	_, err := s.db.Exec(`UPDATE sessions SET remember = 1, expires_at = CASE WHEN mfa_pending = 1 THEN expires_at ELSE ? END WHERE token_hash = ?`,
+		s.Now().Add(RememberMaxAge).UnixMilli(), hashToken(token))
+	return err
+}
+
+// ExpiresIn is how long the session of token lives, for the cookie's Max-Age.
+func (s *Service) ExpiresIn(token string) time.Duration {
+	var exp int64
+	if s.db.QueryRow(`SELECT expires_at FROM sessions WHERE token_hash = ?`, hashToken(token)).Scan(&exp) != nil {
+		return SessionMaxAge
+	}
+	return time.UnixMilli(exp).Sub(s.Now())
+}
+
 func (s *Service) Logout(c Client, token string) {
 	s.db.Exec(`DELETE FROM sessions WHERE token_hash = ?`, hashToken(token))
 	audit.Record(s.db, audit.Event{Action: "logout", OK: true, IP: c.IP, UserAgent: c.UserAgent})
 }
 
 func (s *Service) ListSessions() ([]Session, error) {
-	rows, err := s.db.Query(`SELECT s.id, s.created_at, s.last_seen_at, s.expires_at, s.ip, s.user_agent, s.member_id, COALESCE(m.username, '')
+	rows, err := s.db.Query(`SELECT s.id, s.created_at, s.last_seen_at, s.expires_at, s.ip, s.user_agent, s.member_id, COALESCE(m.username, ''), s.remember
 		FROM sessions s LEFT JOIN members m ON m.id = s.member_id
 		WHERE s.mfa_pending = 0 AND s.expires_at > ? ORDER BY s.last_seen_at DESC`, s.Now().UnixMilli())
 	if err != nil {
@@ -543,7 +566,7 @@ func (s *Service) ListSessions() ([]Session, error) {
 	out := []Session{}
 	for rows.Next() {
 		var x Session
-		if err := rows.Scan(&x.ID, &x.CreatedAt, &x.LastSeenAt, &x.ExpiresAt, &x.IP, &x.UserAgent, &x.MemberID, &x.Username); err != nil {
+		if err := rows.Scan(&x.ID, &x.CreatedAt, &x.LastSeenAt, &x.ExpiresAt, &x.IP, &x.UserAgent, &x.MemberID, &x.Username, &x.Remember); err != nil {
 			return nil, err
 		}
 		out = append(out, x)

@@ -17,7 +17,7 @@ interface Store {
   auth: "loading" | "setup" | "out" | "needs2fa" | "in";
   me: Profile | null;
   refreshMe: () => Promise<boolean>;
-  login: (u: string, p: string) => Promise<{ ok: boolean; error?: string }>;
+  login: (u: string, p: string, remember?: boolean) => Promise<{ ok: boolean; error?: string }>;
   verify2fa: (code: string, recovery: boolean) => Promise<{ ok: boolean; error?: string }>;
   backToLogin: () => void;
   logout: () => void;
@@ -246,10 +246,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     auth,
     me,
     refreshMe,
-    login: async (u, p) => {
+    login: async (u, p, remember = false) => {
       if (!u.trim() || !p) return { ok: false, error: "Enter your username and password." };
       try {
-        const r = await api<{ status: "ok" | "2fa" }>("POST", "/api/auth/login", { username: u, password: p });
+        const r = await api<{ status: "ok" | "2fa" }>("POST", "/api/auth/login", { username: u, password: p, remember });
         if (r.status === "2fa") setAuth("needs2fa");
         else await refreshMe();
         return { ok: true };
