@@ -45,4 +45,12 @@ jobs:
               CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags "-s -w" -o /dev/null ./cmd/$pkg
             done
           done
-      - run: bash -n scripts/install-server.sh internal/server/agentbin/uninstall.sh
+      - run: bash -n scripts/install-server.sh scripts/fleetwatch internal/server/agentbin/uninstall.sh
+      - name: COMMANDS.md matches fleetwatch help
+        run: diff -u COMMANDS.md <(bash scripts/fleetwatch help --markdown)
+      - name: .env.example lists every setting the helper knows
+        run: |
+          known="$(sed -n 's/^KNOWN_KEYS="\(.*\)"//p' scripts/fleetwatch | tr ' ' '
+' | sort)"
+          example="$(grep -oE '^#? ?[A-Z_]+=' .env.example | tr -d '# =' | sort)"
+          diff <(echo "$known") <(echo "$example")

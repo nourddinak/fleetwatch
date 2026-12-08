@@ -1,0 +1,2463 @@
+#!/usr/bin/env bash
+# fleetwatch: run, check, fix, update and remove the Fleetwatch central server
+# (ops-server) on this machine. Installed as /usr/local/bin/fleetwatch by the installer.
+#
+#   fleetwatch help            every command, grouped
+#   fleetwatch help <command>  details and examples
+#
+# Everything is read from /etc/ops-server.env; nothing about the port or the paths is
+# hard-coded. The whole script sits in main(), so a partial download never runs.
+set -euo pipefail
+
+FW_VERSION="dev" # set to the release version when a release is built
+
+APP=fleetwatch
+SVC=ops-server
+SVC_USER=ops
+BIN=/usr/local/bin/ops-server
+HELPER=/usr/local/bin/fleetwatch
+ENV_FILE=/etc/ops-server.env
+UNIT_DIR=/etc/systemd/system
+COMPLETION=/etc/bash_completion.d/fleetwatch
+CADDYFILE=/etc/caddy/Caddyfile
+SITE=/etc/caddy/fleetwatch.caddy
+STATUS_SITE=/etc/caddy/fleetwatch-status.caddy
+DEFAULT_SOURCE=https://github.com/nourddinak/fleetwatch/releases
+INSTALL_URL="https://github.com/nourddinak/fleetwatch/releases/latest/download/install.sh"
+LOCK=/run/fleetwatch.lock
+REQUIRED_KEYS="OPS_DATA_DIR OPS_LISTEN OPS_PUBLIC_URL"
+KNOWN_KEYS="OPS_DATA_DIR OPS_LISTEN OPS_PUBLIC_URL OPS_SECRET_KEY OPS_UPDATE_SOURCE ADMIN_USERNAME ADMIN_PASSWORD_HASH FLEETWATCH_PROXY FLEETWATCH_DOMAIN_ALIASES FLEETWATCH_BACKUP_KEEP"
+# Files in the data directory that only root writes (the root helper's results); the
+# server reads them, so they stay root-owned and world-readable.
+ROOT_OWNED="update-status.json caddy-status.json ffmpeg-status.json"
+
+# ---------------------------------------------------------------- the command catalog
+# One block per command. `fleetwatch help`, `fleetwatch help <command>`, the bash
+# completion and COMMANDS.md (`fleetwatch help --markdown`) are all generated from it.
+catalog() {
+	cat <<'EOF'
+@group Help
+@cmd help [COMMAND]
+@sudo no
+@sum List every command, or show the details of one
+@desc Running fleetwatch with no command shows the same list.
+@opt COMMAND :: the command to explain, e.g. `update` or `config set`
+@ex fleetwatch help
+@ex fleetwatch help backup
+
+@cmd completion
+@sudo no
+@sum Print the bash completion script
+@desc The installer puts it in /etc/bash_completion.d/fleetwatch, so commands complete with Tab in new shells.
+@ex fleetwatch completion | sudo tee /etc/bash_completion.d/fleetwatch >/dev/null
+
+@group Info
+@cmd status
+@sudo no
+@sum Service state, health, URL, version, uptime, port and memory
+@desc Exits 0 when the server runs and answers its health check, 1 otherwise.
+@ex fleetwatch status
+
+@cmd status --json
+@sudo no
+@sum The same as status, as JSON for scripts
+@ex fleetwatch status --json
+
+@cmd health
+@sudo no
+@sum Only the health check: exit code 0 when healthy, 1 when not
+@desc Asks the server's own /api/health on its local port. Quiet with --quiet, for cron jobs and monitors.
+@opt --quiet :: print nothing, only set the exit code
+@ex fleetwatch health || echo "Fleetwatch is down"
+
+@cmd url
+@sudo no
+@sum The dashboard's public URL
+@ex fleetwatch url
+
+@cmd version
+@sudo no
+@sum The installed version, the newest release and this helper's version
+@ex fleetwatch version
+
+@cmd info
+@sudo no
+@sum Paths, service user, port, domain, settings file, data size and backups
+@desc Without sudo it shows what it can read; with sudo it shows everything.
+@ex sudo fleetwatch info
+
+@cmd ports
+@sudo no
+@sum What Fleetwatch and Caddy listen on
+@desc Process names show only with sudo.
+@ex sudo fleetwatch ports
+
+@cmd disk
+@sudo yes
+@sum Size of the data, backups and logs, and the free disk space
+@ex sudo fleetwatch disk
+
+@cmd doctor
+@sudo no
+@sum Check everything and print ✓ or ✗ with the fix for each problem
+@desc Checks the service, health, port, settings file (against the known settings), permissions, disk space, Caddy (validated as the caddy user), DNS, the HTTPS certificate and its days left, the firewall, the one-click update helper, the clock (2FA codes need it), recent backups and newer releases. Exits 1 when any check fails. Run it with sudo to get every check.
+@ex sudo fleetwatch doctor
+
+@group Service
+@cmd start
+@sudo yes
+@sum Start the server and wait until it answers
+@ex sudo fleetwatch start
+
+@cmd stop
+@sudo yes
+@sum Stop the server (agents buffer their logs until it is back)
+@ex sudo fleetwatch stop
+
+@cmd restart
+@sudo yes
+@sum Restart the server, wait up to 30 s for its health check and say OK or what to check
+@ex sudo fleetwatch restart
+
+@cmd enable
+@sudo yes
+@sum Start the server on boot
+@ex sudo fleetwatch enable
+
+@cmd disable
+@sudo yes
+@sum Do not start the server on boot (does not stop it now)
+@ex sudo fleetwatch disable
+
+@cmd logs [N]
+@sudo no
+@sum Follow the server's log, showing the last N lines first (default 100)
+@desc Needs sudo unless your user is in the adm or systemd-journal group. Stops following when the output is not a terminal.
+@opt N :: how many earlier lines to show first
+@opt --no-follow :: print and exit
+@ex fleetwatch logs 200
+
+@cmd logs --since TIME
+@sudo no
+@sum The log from a point in time, without following
+@opt TIME :: anything journalctl understands: "1 hour ago", "today", "2026-12-08 09:00"
+@ex fleetwatch logs --since "1 hour ago"
+
+@cmd logs --errors
+@sudo no
+@sum Only warnings and errors
+@desc Combines with N and --since.
+@ex fleetwatch logs --errors --since today
+
+@cmd logs --export FILE
+@sudo yes
+@sum Save the whole log to FILE, secrets masked
+@desc Combines with --since. The file is created with mode 600.
+@ex sudo fleetwatch logs --export /root/fleetwatch.log --since "2 days ago"
+
+@group Config
+@cmd config
+@sudo yes
+@sum Open the settings file in $EDITOR, check it, then offer to restart
+@desc Edits a copy; a copy with mistakes is not saved.
+@ex sudo EDITOR=nano fleetwatch config
+
+@cmd config show
+@sudo yes
+@sum Every setting, secrets masked (****)
+@ex sudo fleetwatch config show
+
+@cmd config get KEY
+@sudo yes
+@sum One setting's value (secrets too: it prints exactly what is stored)
+@ex sudo fleetwatch config get OPS_PUBLIC_URL
+
+@cmd config set KEY VALUE
+@sudo yes
+@sum Check and save a setting, then restart the server
+@desc OPS_LISTEN goes through `port set` and OPS_PUBLIC_URL through `domain set`, so Caddy follows. Unknown keys need confirming.
+@opt KEY VALUE :: e.g. OPS_UPDATE_SOURCE off, FLEETWATCH_BACKUP_KEEP 30
+@ex sudo fleetwatch config set FLEETWATCH_BACKUP_KEEP 30
+
+@cmd config unset KEY
+@sudo yes
+@sum Remove a setting (required settings cannot be removed), then restart
+@ex sudo fleetwatch config unset OPS_UPDATE_SOURCE
+
+@cmd config check
+@sudo yes
+@sum Missing, unknown and invalid settings, compared with the known settings
+@desc The known settings are listed in .env.example in the repository. Exits 1 when something is wrong.
+@ex sudo fleetwatch config check
+
+@group Domain and network
+@cmd domain
+@sudo no
+@sum The dashboard's domain
+@ex fleetwatch domain
+
+@cmd domain set NEW
+@sudo yes
+@sum Move the dashboard to a new domain: OPS_PUBLIC_URL, the Caddy site and a safe Caddy reload
+@desc The old domain keeps working as an alias, because agents connect to the address they were installed with. Re-run the agent install command on each VPS, then drop the old domain with --only.
+@opt --only :: serve only NEW, without the old domain
+@ex sudo fleetwatch domain set ops.example.org
+
+@cmd port
+@sudo no
+@sum The local port the server listens on
+@ex fleetwatch port
+
+@cmd port set N
+@sudo yes
+@sum Move the server to port N (checked free), update Caddy and restart
+@desc If the server or Caddy does not come up on the new port, the old port is put back.
+@ex sudo fleetwatch port set 24816
+
+@cmd port random
+@sudo yes
+@sum Move the server to a random free port between 20000 and 39999
+@ex sudo fleetwatch port random
+
+@cmd https
+@sudo no
+@sum The HTTPS certificate Caddy serves: issuer, expiry, days left
+@ex fleetwatch https
+
+@cmd firewall
+@sudo yes
+@sum Open ports 80 and 443 in ufw, firewalld or iptables
+@desc The server's own port stays on loopback and is never opened.
+@ex sudo fleetwatch firewall
+
+@group Updates
+@cmd update [vX.Y.Z]
+@sudo yes
+@sum Install the newest release, or the one given (also to downgrade)
+@desc Downloads the release, checks its SHA-256 and that it reports the right version, backs up, keeps the current binary as ops-server.prev, swaps it in atomically and restarts. If the new version does not answer its health check within 30 s, the previous one is put back by itself. Also updates this helper.
+@opt vX.Y.Z :: the release to install
+@opt --force :: reinstall the same version
+@ex sudo fleetwatch update
+@ex sudo fleetwatch update v0.9.160
+
+@cmd update --check
+@sudo no
+@sum Is there a newer release? Changes nothing
+@ex fleetwatch update --check
+
+@cmd releases [N]
+@sudo no
+@sum The newest N releases (default 10), the installed one marked
+@ex fleetwatch releases
+
+@cmd changelog [vX.Y.Z]
+@sudo no
+@sum Release notes of the newest release, or of the one given
+@ex fleetwatch changelog v0.9.161
+
+@cmd rollback
+@sudo yes
+@sum Go back to the version that ran before the last update
+@desc Swaps ops-server and ops-server.prev, so a second rollback undoes the first.
+@ex sudo fleetwatch rollback
+
+@cmd autoupdate on|off
+@sudo yes
+@sum Turn scheduled updates on or off (a systemd timer, daily around 04:30)
+@desc A release that failed and was rolled back is not tried again by the timer.
+@opt TIME :: with on: when to run, e.g. `autoupdate on 05:00`
+@ex sudo fleetwatch autoupdate on
+
+@cmd autoupdate status
+@sudo no
+@sum Whether scheduled updates are on, and the next run
+@ex fleetwatch autoupdate status
+
+@group Data
+@cmd backup
+@sudo yes
+@sum Back up the data now, consistently while the server runs
+@desc Writes /var/lib/ops-server/backups/fleetwatch-backup-DATE.tar.gz (mode 600): the databases (copied with SQLite's VACUUM INTO), the secret key and the rest of the data directory. Settings are not in it; use export for that.
+@ex sudo fleetwatch backup
+
+@cmd backups
+@sudo yes
+@sum List the backups with their size and date
+@ex sudo fleetwatch backups
+
+@cmd restore FILE
+@sudo yes
+@sum Restore a backup: asks first, backs up the current data, restores, restarts
+@opt FILE :: a path, or a name from `fleetwatch backups`
+@ex sudo fleetwatch restore fleetwatch-backup-20261208-031500.tar.gz
+
+@cmd backup prune [KEEP]
+@sudo yes
+@sum Delete all but the newest KEEP backups (default FLEETWATCH_BACKUP_KEEP, else 14)
+@ex sudo fleetwatch backup prune 7
+
+@cmd backup schedule [TIME|off]
+@sudo yes
+@sum Show or change the daily automatic backup (default 03:15), or turn it off
+@desc Each automatic backup also prunes old ones down to FLEETWATCH_BACKUP_KEEP.
+@opt TIME :: HH:MM, or any systemd calendar expression, e.g. "Sun 02:00"
+@ex sudo fleetwatch backup schedule 02:30
+
+@cmd export FILE
+@sudo yes
+@sum A full, portable export: data and settings
+@desc The export holds secrets (the secret key, password hashes, notification credentials): keep it safe. Bring it to a new server with import.
+@ex sudo fleetwatch export /root/fleetwatch-export.tar.gz
+
+@cmd import FILE
+@sudo yes
+@sum Import an export (or a backup), also on a new server
+@desc Install Fleetwatch on the new server first. The local port and data directory are kept; the domain comes from the export, and Caddy follows.
+@ex sudo fleetwatch import /root/fleetwatch-export.tar.gz
+
+@cmd db
+@sudo yes
+@sum Open an SQLite shell on the database, as the service user
+@desc Needs the sqlite3 package. Changes are live: take a backup first.
+@ex sudo fleetwatch db
+
+@cmd db check
+@sudo yes
+@sum Integrity check of every database
+@ex sudo fleetwatch db check
+
+@cmd db vacuum
+@sudo yes
+@sum Compact every database (safe while the server runs)
+@ex sudo fleetwatch db vacuum
+
+@cmd reset
+@sudo yes
+@sum Wipe all data and start over with the setup wizard (type the name to confirm; backs up first)
+@ex sudo fleetwatch reset
+
+@group Users and admin
+@cmd setup-code
+@sudo yes
+@sum Show the one-time setup code of a fresh install
+@ex sudo fleetwatch setup-code
+
+@cmd create-admin USERNAME
+@sudo yes
+@sum Create the owner account from the console instead of the setup wizard
+@ex sudo fleetwatch create-admin alice
+
+@cmd reset-password [USERNAME]
+@sudo yes
+@sum Set a new password for the owner (default) or a team member; signs them out
+@ex sudo fleetwatch reset-password
+
+@cmd reset-2fa [USERNAME]
+@sudo yes
+@sum Turn off 2FA for the owner (default) or a team member; signs them out
+@ex sudo fleetwatch reset-2fa bob
+
+@cmd unlock [USERNAME]
+@sudo yes
+@sum Re-enable a disabled team member, or without a name clear sign-in lockouts (restarts the server)
+@ex sudo fleetwatch unlock bob
+
+@cmd users
+@sudo yes
+@sum The owner and team members: role, 2FA, state, last sign-in
+@ex sudo fleetwatch users
+
+@cmd sessions
+@sudo yes
+@sum Who is signed in, from where
+@ex sudo fleetwatch sessions
+
+@cmd logout-all
+@sudo yes
+@sum Sign out every session
+@ex sudo fleetwatch logout-all
+
+@cmd audit [N]
+@sudo yes
+@sum The N most recent security events (default 30)
+@ex sudo fleetwatch audit 100
+
+@group Maintenance
+@cmd cleanup
+@sudo yes
+@sum Remove backups beyond the ones kept, the rollback binary and leftover temp files
+@ex sudo fleetwatch cleanup
+
+@cmd fix-permissions
+@sudo yes
+@sum Reset owners and modes of the binary, data, backups, settings and Caddy site
+@ex sudo fleetwatch fix-permissions
+
+@cmd repair
+@sudo yes
+@sum Re-run the safe parts of the installer: service, update helper, timers, Caddy site, completion
+@ex sudo fleetwatch repair
+
+@cmd self-update
+@sudo yes
+@sum Update only this helper command, from the newest release
+@ex sudo fleetwatch self-update
+
+@cmd support-bundle [FILE]
+@sudo yes
+@sum An archive with status, doctor, recent logs and settings, secrets masked
+@desc Look through it before sharing it. Default: /root/fleetwatch-support-DATE.
+@ex sudo fleetwatch support-bundle
+
+@cmd exec -- ARGS
+@sudo yes
+@sum Run ops-server's own CLI as the service user, with the settings loaded
+@ex sudo fleetwatch exec -- version
+
+@cmd uninstall
+@sudo yes
+@sum Remove the server, its service, Caddy site and this helper; keep the data and settings
+@ex sudo fleetwatch uninstall
+
+@cmd uninstall --purge
+@sudo yes
+@sum Remove everything, data and settings too (type the name to confirm)
+@desc A last export is written to /root first, unless --no-backup is given.
+@opt --no-backup :: do not write the last export
+@ex sudo fleetwatch uninstall --purge
+EOF
+}
+
+main() {
+	# ------------------------------------------------------------------------ output
+	if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+		C_OK=$'\e[32m' C_ERR=$'\e[31m' C_WARN=$'\e[33m' C_DIM=$'\e[2m' C_B=$'\e[1m' C_0=$'\e[0m'
+	else
+		C_OK="" C_ERR="" C_WARN="" C_DIM="" C_B="" C_0=""
+	fi
+	ok() { printf '%s✓%s %s\n' "$C_OK" "$C_0" "$*"; }
+	bad() { printf '%s✗%s %s\n' "$C_ERR" "$C_0" "$*"; }
+	warn() { printf '%s!%s %s\n' "$C_WARN" "$C_0" "$*"; }
+	hint() { printf '    %s→ %s%s\n' "$C_DIM" "$*" "$C_0"; }
+	die() {
+		bad "$*" >&2
+		exit 1
+	}
+
+	# ------------------------------------------------------------------------- flags
+	YES=0 JSON=0 AUTO=0 QUIET=0
+	local orig=("$@") args=() a passthru=0
+	for a in "$@"; do
+		if [ "$passthru" -eq 1 ]; then
+			args+=("$a")
+			continue
+		fi
+		case "$a" in
+		--) passthru=1 args+=("$a") ;;
+		--yes | -y) YES=1 ;;
+		--json) JSON=1 ;;
+		--auto) AUTO=1 ;;
+		--quiet | -q) QUIET=1 ;;
+		--no-color) C_OK="" C_ERR="" C_WARN="" C_DIM="" C_B="" C_0="" ;;
+		*) args+=("$a") ;;
+		esac
+	done
+	set -- "${args[@]+"${args[@]}"}"
+	CMDLINE="${orig[*]+"${orig[*]}"}"
+	SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "$0")"
+	# Temp dirs live under one per-run dir, removed on exit (tmpdir runs in $(...) subshells,
+	# so it cannot add to a list here).
+	FW_TMP="$(mktemp -d /tmp/fleetwatch.XXXXXX)"
+	TMPS=("$FW_TMP")
+	trap 'for t in "${TMPS[@]+"${TMPS[@]}"}"; do rm -rf "$t"; done' EXIT
+
+	need_root() { [ "$(id -u)" -eq 0 ] || die "Run with sudo: sudo $APP $CMDLINE"; }
+	need_installed() { [ -x "$BIN" ] || die "Fleetwatch is not installed here (no $BIN). Install it: curl -fsSL $INSTALL_URL | sudo bash -s -- --domain ops.example.com"; }
+	tmpdir() { mktemp -d "$FW_TMP/t.XXXXXX"; }
+	lock() {
+		exec 9>"$LOCK"
+		flock -n 9 || die "Another fleetwatch update, backup or restore is running; try again when it is done."
+	}
+	confirm() {
+		[ "$YES" -eq 1 ] && return 0
+		[ -t 0 ] || die "$1 This needs a yes: add --yes to run it without asking."
+		local r
+		read -r -p "$1 [y/N] " r
+		[[ "$r" =~ ^[Yy]([Ee][Ss])?$ ]] || {
+			echo "Nothing changed."
+			exit 1
+		}
+	}
+	confirm_name() {
+		[ "$YES" -eq 1 ] && return 0
+		[ -t 0 ] || die "This needs confirming: add --yes to run it without asking."
+		local r
+		read -r -p "Type $APP to confirm: " r
+		[ "$r" = "$APP" ] || {
+			echo "Nothing changed."
+			exit 1
+		}
+	}
+
+	# ----------------------------------------------------------------------- settings
+	envget() { # KEY [DEFAULT]: the value in the settings file, quotes removed
+		local v=""
+		if [ -r "$ENV_FILE" ]; then v="$(sed -n "s/^$1=//p" "$ENV_FILE" | tail -n1)"; fi
+		case "$v" in \'*\' | \"*\") v="${v:1:${#v}-2}" ;; esac
+		printf '%s' "${v:-${2:-}}"
+	}
+	url_host() {
+		local u="${1#*://}"
+		u="${u%%/*}"
+		printf '%s' "${u%%:*}"
+	}
+	is_domain() { [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]] && ! [[ "$1" =~ ^[0-9.]+$ ]]; }
+	site_domain() { [ -r "$SITE" ] && sed -n 's/^\([A-Za-z0-9.-]\+\)[ ,].*{$/\1/p' "$SITE" | head -n1; }
+	load_env() {
+		DATA="$(envget OPS_DATA_DIR /var/lib/ops-server)"
+		LISTEN="$(envget OPS_LISTEN)"
+		if [ -z "$LISTEN" ] && [ -r "$SITE" ]; then # without sudo: the Caddy site (644) says where it proxies
+			LISTEN="$(sed -n 's/^[[:space:]]*reverse_proxy[[:space:]]\+\([^[:space:]]\+\).*/\1/p' "$SITE" | head -n1)"
+		fi
+		LISTEN="${LISTEN:-127.0.0.1:8090}"
+		PORT="${LISTEN##*:}"
+		local host="${LISTEN%:*}"
+		case "$host" in "" | 0.0.0.0) host=127.0.0.1 ;; "[::]") host="[::1]" ;; esac
+		HEALTH_URL="http://$host:$PORT/api/health"
+		PUBLIC_URL="$(envget OPS_PUBLIC_URL)"
+		if [ -z "$PUBLIC_URL" ]; then
+			local d
+			d="$(site_domain || true)"
+			[ -n "$d" ] && PUBLIC_URL="https://$d"
+		fi
+		DOMAIN="$(url_host "$PUBLIC_URL")"
+		BACKUPS="$DATA/backups"
+		SOURCE="$(envget OPS_UPDATE_SOURCE)"
+		UPDATES_OFF=0
+		[ "$SOURCE" = off ] && UPDATES_OFF=1
+		case "$SOURCE" in "" | off) SOURCE="$DEFAULT_SOURCE" ;; esac
+		SOURCE="${SOURCE%/}"
+		PROXY="$(envget FLEETWATCH_PROXY caddy)"
+		KEEP="$(envget FLEETWATCH_BACKUP_KEEP 14)"
+		[[ "$KEEP" =~ ^[1-9][0-9]*$ ]] || KEEP=14
+	}
+	is_secret_key() { [[ "$1" =~ (SECRET|KEY|TOKEN|PASS|HASH|PRIVATE|CREDENTIAL) ]]; }
+	mask_env() { # settings file on stdin → secrets masked
+		local line k
+		while IFS= read -r line || [ -n "$line" ]; do
+			k="${line%%=*}"
+			if [[ "$line" == *=* ]] && [[ "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && is_secret_key "$k"; then
+				printf '%s=****\n' "$k"
+			else
+				printf '%s\n' "$line"
+			fi
+		done
+	}
+	mask_text() { # logs on stdin → anything that looks like a secret masked
+		sed -E -e 's/(setup_code=)[A-Z2-7-]+/\1****/g' \
+			-e 's/\$argon2id\$[^ "]+/****/g' \
+			-e 's/((token|secret|password|passwd|apikey|api_key|authorization|bearer|cookie)[" ]*[:=][" ]*)[^ ",]+/\1****/Ig' \
+			-e 's/(Bearer )[A-Za-z0-9._~+\/-]+=*/\1****/g'
+	}
+	validate_kv() { # KEY VALUE: prints the problem and fails when VALUE is not valid for KEY
+		local k="$1" v="$2"
+		[[ "$v" != *$'\n'* ]] || {
+			echo "$k: the value cannot span lines"
+			return 1
+		}
+		case "$k" in
+		OPS_LISTEN) [[ "$v" =~ ^([A-Za-z0-9.-]*|\[[0-9a-fA-F:]+\]):([0-9]{1,5})$ ]] && [ "${BASH_REMATCH[2]}" -ge 1 ] && [ "${BASH_REMATCH[2]}" -le 65535 ] || {
+			echo "OPS_LISTEN must be host:port, e.g. 127.0.0.1:24816"
+			return 1
+		} ;;
+		OPS_PUBLIC_URL) [[ "$v" =~ ^https?://[^/[:space:]]+/?$ ]] || {
+			echo "OPS_PUBLIC_URL must be like https://ops.example.com"
+			return 1
+		} ;;
+		OPS_DATA_DIR) [[ "$v" == /* ]] || {
+			echo "OPS_DATA_DIR must be an absolute path"
+			return 1
+		} ;;
+		OPS_SECRET_KEY) [ "$(printf '%s' "$v" | base64 -d 2>/dev/null | wc -c)" -eq 32 ] || {
+			echo "OPS_SECRET_KEY must be 32 bytes in base64 (openssl rand -base64 32)"
+			return 1
+		} ;;
+		OPS_UPDATE_SOURCE) [[ "$v" == off || "$v" =~ ^https?://[^[:space:]]+$ ]] || {
+			echo "OPS_UPDATE_SOURCE must be off or a releases URL"
+			return 1
+		} ;;
+		ADMIN_USERNAME) [[ "$v" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || {
+			echo "ADMIN_USERNAME: letters, digits, . _ - only"
+			return 1
+		} ;;
+		ADMIN_PASSWORD_HASH) [[ "$v" == '$argon2id$'* ]] || {
+			echo "ADMIN_PASSWORD_HASH must be an argon2id hash (sudo fleetwatch exec -- hash-password)"
+			return 1
+		} ;;
+		FLEETWATCH_PROXY) [[ "$v" == caddy || "$v" == none ]] || {
+			echo "FLEETWATCH_PROXY must be caddy or none"
+			return 1
+		} ;;
+		FLEETWATCH_DOMAIN_ALIASES)
+			local d
+			for d in ${v//,/ }; do is_domain "$d" || {
+				echo "FLEETWATCH_DOMAIN_ALIASES: $d is not a domain"
+				return 1
+			}; done
+			;;
+		FLEETWATCH_BACKUP_KEEP) [[ "$v" =~ ^[1-9][0-9]{0,3}$ ]] || {
+			echo "FLEETWATCH_BACKUP_KEEP must be a number from 1 to 9999"
+			return 1
+		} ;;
+		*) [[ "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || {
+			echo "$k is not a valid name"
+			return 1
+		} ;;
+		esac
+	}
+	check_env_file() { # FILE: prints problems; fails on errors (unknown keys are warnings)
+		local f="$1" line k v errs=0 seen=" "
+		while IFS= read -r line || [ -n "$line" ]; do
+			[[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+			if [[ "$line" != *=* ]]; then
+				bad "not KEY=VALUE: $line"
+				errs=$((errs + 1))
+				continue
+			fi
+			k="${line%%=*}" v="${line#*=}"
+			case "$v" in \'*\' | \"*\") v="${v:1:${#v}-2}" ;; esac
+			seen+="$k "
+			if ! msg="$(validate_kv "$k" "$v")"; then
+				bad "$msg"
+				errs=$((errs + 1))
+			elif [[ " $KNOWN_KEYS " != *" $k "* ]]; then
+				warn "unknown setting $k (typo? known: see .env.example)"
+			fi
+		done <"$f"
+		for k in $REQUIRED_KEYS; do
+			[[ "$seen" == *" $k "* ]] || {
+				bad "missing $k"
+				errs=$((errs + 1))
+			}
+		done
+		[ "$errs" -eq 0 ]
+	}
+	env_perms() { # FILE
+		chown "root:$SVC_USER" "$1" 2>/dev/null || chown root:root "$1"
+		chmod 640 "$1"
+	}
+	env_set() { # KEY VALUE
+		local q="$2" tmp
+		if [[ ! "$q" =~ ^[A-Za-z0-9_./:@+,=%-]*$ ]]; then
+			[[ "$q" != *"'"* ]] || die "Values cannot contain a single quote."
+			q="'$q'"
+		fi
+		tmp="$(mktemp "$ENV_FILE.XXXXXX")"
+		K="$1" V="$q" awk 'BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"]; done = 0 }
+			index($0, k "=") == 1 { if (!done) { print k "=" v; done = 1 }; next }
+			{ print }
+			END { if (!done) print k "=" v }' "$ENV_FILE" >"$tmp"
+		env_perms "$tmp"
+		mv -f "$tmp" "$ENV_FILE"
+	}
+	env_unset() { # KEY
+		local tmp
+		tmp="$(mktemp "$ENV_FILE.XXXXXX")"
+		K="$1" awk 'index($0, ENVIRON["K"] "=") != 1' "$ENV_FILE" >"$tmp"
+		env_perms "$tmp"
+		mv -f "$tmp" "$ENV_FILE"
+	}
+
+	# ------------------------------------------------------------------- the service
+	as_app() { (cd / && runuser -u "$SVC_USER" -- "$BIN" --env "$ENV_FILE" "$@"); }
+	installed_version() { "$BIN" version 2>/dev/null || echo unknown; }
+	health_json() { curl -fsS --max-time 3 "$HEALTH_URL" 2>/dev/null; }
+	healthy() {
+		local j
+		j="$(health_json)" || return 1
+		[[ "$j" == *'"status":"ok"'* ]]
+	}
+	health_version() { health_json | sed -n 's/.*"version":"\([^"]*\)".*/\1/p'; }
+	wait_health() { # SECONDS [VERSION]
+		local i j
+		for ((i = 0; i < $1; i++)); do
+			if j="$(health_json)" && [[ "$j" == *'"status":"ok"'* ]]; then
+				[ -z "${2:-}" ] && return 0
+				[[ "$j" == *"\"version\":\"${2#v}\""* ]] && return 0
+			fi
+			sleep 1
+		done
+		return 1
+	}
+	restart_app() { # [VERSION]
+		systemctl restart "$SVC"
+		if wait_health 30 "${1:-}"; then
+			ok "Fleetwatch $(health_version) is up and healthy"
+			return 0
+		fi
+		bad "Fleetwatch did not answer its health check ($HEALTH_URL) within 30 s"
+		hint "check: fleetwatch logs 50   and   sudo fleetwatch doctor"
+		return 1
+	}
+	latest_tag() {
+		local loc
+		loc="$(curl -fsSI --max-time 10 "$SOURCE/latest" 2>/dev/null | tr -d '\r' | sed -n 's/^[Ll]ocation: *//p' | tail -n1)" || true
+		loc="${loc##*/}"
+		[[ "$loc" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+		printf '%s' "$loc"
+	}
+	ver_gt() { # A > B
+		local a="${1#v}" b="${2#v}"
+		[ "$a" != "$b" ] && [ "$(printf '%s\n%s\n' "$a" "$b" | sort -V | tail -n1)" = "$a" ]
+	}
+	arch() {
+		case "$(uname -m)" in
+		x86_64 | amd64) echo amd64 ;;
+		aarch64 | arm64) echo arm64 ;;
+		*) die "Unsupported CPU $(uname -m)" ;;
+		esac
+	}
+	download() { curl -fsSL --retry 2 --max-time 300 -o "$2" "$1"; }
+	verify_sum() { # FILE SUMS NAME: accepts "hash  name" and "hash *name"
+		local want got
+		want="$(awk -v n="$3" '{ f = $2; sub(/^\*/, "", f) } f == n { print $1; exit }' "$2")"
+		[ -n "$want" ] || {
+			bad "The release's checksums have no entry for $3"
+			return 1
+		}
+		got="$(sha256sum "$1" | cut -d' ' -f1)"
+		[ "$want" = "$got" ] || {
+			bad "Checksum mismatch for $3: the download is corrupt or was tampered with"
+			return 1
+		}
+	}
+	human() { numfmt --to=iec --suffix=B "${1:-0}" 2>/dev/null || echo "${1:-0} B"; }
+	dir_size() { du -sb "$@" 2>/dev/null | awk '{ s += $1 } END { print s + 0 }'; }
+	unit_active() { systemctl is-active --quiet "$1" 2>/dev/null; }
+	unit_enabled() { systemctl is-enabled --quiet "$1" 2>/dev/null; }
+
+	# --------------------------------------------------------------------------- Caddy
+	caddy_validate() { # CADDYFILE, as the caddy user so file permissions are checked too
+		if id caddy >/dev/null 2>&1; then
+			local home
+			home="$(getent passwd caddy | cut -d: -f6 || true)"
+			home="${home:-/var/lib/caddy}"
+			[ -d "$home" ] || install -d -o caddy -g caddy -m 0750 "$home" # some installs lack it; Caddy keeps its certificates there
+			(cd / && runuser -u caddy -- env HOME="$home" XDG_DATA_HOME="$home/.local/share" XDG_CONFIG_HOME="$home/.config" \
+				caddy validate --config "$1" --adapter caddyfile)
+		else
+			caddy validate --config "$1" --adapter caddyfile
+		fi
+	}
+	# caddy_apply TARGET=SOURCE...: put each SOURCE at TARGET (empty SOURCE removes it),
+	# validate as the caddy user, reload a running Caddy. On any failure every file is put
+	# back exactly as it was (and Caddy reloaded if it had been), so other sites never go down.
+	caddy_apply() {
+		local bk pair t s i=0 out reloaded=0
+		bk="$(tmpdir)"
+		_CA_T=()
+		for pair; do
+			t="${pair%%=*}"
+			_CA_T+=("$t")
+			if [ -e "$t" ]; then cp -a "$t" "$bk/$i"; else : >"$bk/$i.absent"; fi
+			i=$((i + 1))
+		done
+		_ca_restore() {
+			local j=0 x
+			for x in "${_CA_T[@]}"; do
+				if [ -e "$bk/$j.absent" ]; then rm -f "$x"; else cp -a "$bk/$j" "$x"; fi
+				j=$((j + 1))
+			done
+			[ "$reloaded" -eq 1 ] && systemctl reload caddy >/dev/null 2>&1 || true
+		}
+		for pair; do
+			t="${pair%%=*}" s="${pair#*=}"
+			if [ -z "$s" ]; then
+				rm -f "$t"
+			elif [ -e "$t" ]; then
+				install -m "$(stat -c %a "$t")" -o "$(stat -c %u "$t")" -g "$(stat -c %g "$t")" "$s" "$t.fwnew" && mv -f "$t.fwnew" "$t"
+			else
+				install -m 0644 -o root -g root "$s" "$t.fwnew" && mv -f "$t.fwnew" "$t"
+			fi
+		done
+		if ! out="$(caddy_validate "$CADDYFILE" 2>&1)"; then
+			_ca_restore
+			bad "Caddy rejected the new configuration; the previous files were put back:"
+			printf '%s\n' "$out" | grep -iE '"?error|err:' | tail -n 3 | sed 's/^/    /' >&2 || true
+			return 1
+		fi
+		if unit_active caddy; then
+			reloaded=1
+			if ! out="$(systemctl reload caddy 2>&1)"; then
+				_ca_restore
+				bad "Caddy did not accept the reload; the previous configuration was put back and reloaded"
+				printf '%s\n' "$out" | tail -n 3 | sed 's/^/    /' >&2
+				return 1
+			fi
+		elif [ "${CADDY_START:-0}" = 1 ]; then
+			systemctl enable --now caddy >/dev/null 2>&1 || {
+				_ca_restore
+				bad "Caddy did not start; check: journalctl -u caddy -n 30"
+				return 1
+			}
+		else
+			warn "Caddy is not running; the configuration is saved. Start it with: sudo systemctl start caddy"
+		fi
+	}
+	caddyfile_with_import() { # OUT: the Caddyfile with our import line (and without v0.9.0's inline block)
+		if [ -f "$CADDYFILE" ]; then
+			sed -e "\#^import $SITE\$#d" -e '/^# >>> fleetwatch/,/^# <<< fleetwatch/d' "$CADDYFILE" >"$1"
+			[ ! -s "$1" ] || [ -z "$(tail -c1 "$1")" ] || echo >>"$1"
+		else
+			: >"$1"
+		fi
+		printf 'import %s\n' "$SITE" >>"$1"
+	}
+	site_render() { # OUT
+		"$BIN" caddy-config "$DOMAIN" "$LISTEN" >"$1"
+		local aliases
+		aliases="$(envget FLEETWATCH_DOMAIN_ALIASES)"
+		if [ -n "$aliases" ]; then
+			local esc="${DOMAIN//./\\.}"
+			sed -i "s/^$esc {\$/$DOMAIN, ${aliases//,/, } {/" "$1"
+		fi
+	}
+	caddy_managed() { [ "$PROXY" = caddy ] && command -v caddy >/dev/null 2>&1 && is_domain "$DOMAIN"; }
+	# caddy_sync [EXTRA TARGET=SOURCE...]: make the site file and import line what they should be.
+	caddy_sync() {
+		caddy_managed || return 0
+		local d pairs=()
+		d="$(tmpdir)"
+		site_render "$d/site"
+		cmp -s "$d/site" "$SITE" 2>/dev/null || pairs+=("$SITE=$d/site")
+		if ! grep -qxF "import $SITE" "$CADDYFILE" 2>/dev/null; then
+			caddyfile_with_import "$d/Caddyfile"
+			pairs+=("$CADDYFILE=$d/Caddyfile")
+		fi
+		pairs+=("$@")
+		[ "${#pairs[@]}" -eq 0 ] && return 0
+		caddy_apply "${pairs[@]}"
+	}
+	status_site_for() { # NEW_LISTEN OUT: the status-page site pointed at a new port, if there is one
+		[ -f "$STATUS_SITE" ] || return 1
+		sed -E "s#reverse_proxy [^[:space:]]+#reverse_proxy $1#" "$STATUS_SITE" >"$2"
+	}
+
+	# ------------------------------------------------------------------------- backups
+	backup_files() { ls -1t "$BACKUPS"/fleetwatch-backup-*.tar.gz 2>/dev/null || true; }
+	# do_backup KIND [LABEL] [OUT]: KIND backup (data) or export (data + settings). Prints the file.
+	do_backup() {
+		local kind="$1" label="${2:-}" out="${3:-}" stage need avail
+		[ -f "$DATA/ops.db" ] || die "No database in $DATA: nothing to back up."
+		install -d -m 0700 -o root -g root "$BACKUPS"
+		need="$(dir_size --exclude=backups "$DATA")"
+		avail="$(df -PB1 "$BACKUPS" | awk 'NR == 2 { print $4 }')"
+		[ "$avail" -gt $((need + need / 5)) ] || die "Not enough free disk for a backup: need about $(human "$need"), $(human "$avail") free. Free space or run: sudo fleetwatch cleanup"
+		stage="$(cd / && runuser -u "$SVC_USER" -- mktemp -d "$DATA/.snapshot.XXXXXX")"
+		TMPS+=("$stage")
+		as_app snapshot "$stage/db" >/dev/null
+		mkdir -p "$stage/data"
+		tar -C "$DATA" --no-wildcards-match-slash --exclude=./backups --exclude='./.snapshot.*' --exclude='./.restore.*' \
+			--exclude='./*.db' --exclude='./*.db-wal' --exclude='./*.db-shm' --exclude=./update-request -cf - . | tar -C "$stage/data" -xpf -
+		mv "$stage"/db/* "$stage/data/"
+		rmdir "$stage/db"
+		printf 'kind=%s\nversion=%s\ncreated=%s\nhost=%s\n' "$kind" "$(installed_version)" "$(date -Is)" "$(hostname)" >"$stage/FLEETWATCH"
+		local parts=(FLEETWATCH data)
+		if [ "$kind" = export ]; then
+			mkdir "$stage/settings"
+			install -m 0600 "$ENV_FILE" "$stage/settings/ops-server.env"
+			parts+=(settings)
+		fi
+		[ -n "$out" ] || out="$BACKUPS/fleetwatch-backup-$(date +%Y%m%d-%H%M%S)${label:+-$label}.tar.gz"
+		(umask 077 && tar -C "$stage" -czf "$out.part" "${parts[@]}")
+		tar -tzf "$out.part" >/dev/null || die "The backup could not be read back; it was not kept."
+		mv -f "$out.part" "$out"
+		chmod 600 "$out"
+		rm -rf "$stage"
+		printf '%s' "$out"
+	}
+	resolve_archive() { # NAME → path
+		local f="$1"
+		[ -f "$f" ] || [ ! -f "$BACKUPS/$f" ] || f="$BACKUPS/$f"
+		[ -f "$f" ] || die "No such file: $1 (see: sudo fleetwatch backups)"
+		f="$(readlink -f "$f")"
+		local list
+		list="$(tar -tzf "$f" 2>/dev/null)" || die "$1 is not a readable .tar.gz archive."
+		grep -qxE '(\./)?FLEETWATCH' <<<"$list" && grep -qE '^(\./)?data/ops\.db$' <<<"$list" || die "$1 is not a Fleetwatch backup or export."
+		printf '%s' "$f"
+	}
+	archive_meta() { tar -xzOf "$1" FLEETWATCH 2>/dev/null | sed -n "s/^$2=//p"; }
+	# restore_data ARCHIVE: replace the data directory's contents (not backups) with the archive's. Leaves the server stopped.
+	restore_data() {
+		local ex x
+		systemctl stop "$SVC" 2>/dev/null || true
+		install -d -m 0700 -o "$SVC_USER" -g "$SVC_USER" "$DATA"
+		ex="$(mktemp -d "$DATA/.restore.XXXXXX")"
+		TMPS+=("$ex")
+		tar -C "$ex" -xzf "$1" data
+		find "$DATA" -mindepth 1 -maxdepth 1 ! -name backups ! -path "$ex" -exec rm -rf {} +
+		(cd "$ex/data" && tar -cf - .) | tar -C "$DATA" -xpf -
+		rm -rf "$ex"
+		find "$DATA" -mindepth 1 -maxdepth 1 ! -name backups -exec chown -R "$SVC_USER:$SVC_USER" {} +
+		chown "$SVC_USER:$SVC_USER" "$DATA"
+		for x in $ROOT_OWNED; do [ ! -f "$DATA/$x" ] || chown root:root "$DATA/$x"; done
+	}
+
+	# ------------------------------------------------------------------------- units
+	write_if_changed() { # FILE CONTENT → returns 0 when it changed
+		if [ -f "$1" ] && [ "$(cat "$1")" = "$2" ]; then return 1; fi
+		printf '%s\n' "$2" >"$1.fwnew"
+		chmod 644 "$1.fwnew"
+		mv -f "$1.fwnew" "$1"
+	}
+	service_unit() {
+		cat <<EOF
+[Unit]
+Description=Fleetwatch central server
+Documentation=https://github.com/nourddinak/fleetwatch
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=$SVC_USER
+Group=$SVC_USER
+EnvironmentFile=$ENV_FILE
+ExecStart=$BIN serve
+Restart=always
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=$DATA
+
+[Install]
+WantedBy=multi-user.target
+EOF
+	}
+	timer_units() { # NAME DESCRIPTION EXEC CALENDAR RANDOM_DELAY
+		TIMER_SERVICE="[Unit]
+Description=$2
+
+[Service]
+Type=oneshot
+ExecStart=$3"
+		TIMER_TIMER="[Unit]
+Description=$2 (schedule)
+
+[Timer]
+OnCalendar=$4
+RandomizedDelaySec=$5
+Persistent=true
+
+[Install]
+WantedBy=timers.target"
+	}
+	timer_calendar() { sed -n 's/^OnCalendar=//p' "$UNIT_DIR/$1.timer" 2>/dev/null | head -n1 || true; }
+	set_timer() { # NAME DESCRIPTION EXEC CALENDAR RANDOM_DELAY
+		timer_units "$@"
+		write_if_changed "$UNIT_DIR/$1.service" "$TIMER_SERVICE" || true
+		write_if_changed "$UNIT_DIR/$1.timer" "$TIMER_TIMER" || true
+		systemctl daemon-reload
+		systemctl enable "$1.timer" >/dev/null 2>&1
+		systemctl restart "$1.timer"
+	}
+	calendar_of() { # "03:15" → "*-*-* 03:15:00"; anything else must be a valid systemd calendar
+		local c="$1"
+		[[ "$c" =~ ^([01]?[0-9]|2[0-3]):[0-5][0-9]$ ]] && c="*-*-* $c:00"
+		systemd-analyze calendar "$c" >/dev/null 2>&1 || die "Not a valid time: $1 (use HH:MM, or a systemd calendar like \"Sun 02:00\")"
+		printf '%s' "$c"
+	}
+	next_run() { systemctl show "$1.timer" -p NextElapseUSecRealtime --value 2>/dev/null | sed 's/^$/-/'; }
+
+	# ================================================================== the commands
+	cmd_help() {
+		if [ "${1:-}" = --markdown ]; then
+			help_markdown
+			return
+		fi
+		local groups=() cmds=() sudos=() sums=() g="" c="" s="" m="" line
+		while IFS= read -r line; do
+			case "$line" in
+			"@group "*) g="${line#@group }" ;;
+			"@cmd "*) c="${line#@cmd }" ;;
+			"@sudo "*) s="${line#@sudo }" ;;
+			"@sum "*)
+				m="${line#@sum }"
+				groups+=("$g") cmds+=("$c") sudos+=("$s") sums+=("$m")
+				;;
+			esac
+		done < <(catalog)
+		if [ $# -gt 0 ]; then
+			help_detail "$*"
+			return
+		fi
+		local i w=0 shown last=""
+		for i in "${!cmds[@]}"; do
+			shown="${cmds[$i]}"
+			[ "${sudos[$i]}" = yes ] && shown="sudo $APP $shown" || shown="$APP $shown"
+			[ ${#shown} -gt "$w" ] && w=${#shown}
+		done
+		printf '%sFleetwatch server command%s (helper %s)\n\n' "$C_B" "$C_0" "$FW_VERSION"
+		printf 'Usage: %s <command> [options]    Add --yes to answer yes to questions (for scripts).\n' "$APP"
+		for i in "${!cmds[@]}"; do
+			if [ "${groups[$i]}" != "$last" ]; then
+				printf '\n%s%s%s\n' "$C_B" "${groups[$i]}" "$C_0"
+				last="${groups[$i]}"
+			fi
+			shown="${cmds[$i]}"
+			[ "${sudos[$i]}" = yes ] && shown="sudo $APP $shown" || shown="$APP $shown"
+			printf '  %-*s  %s\n' "$w" "$shown" "${sums[$i]}"
+		done
+		printf '\nDetails and examples: %s help <command>    All commands with examples: COMMANDS.md\n' "$APP"
+	}
+	# Blocks as records: CMD<TAB>SUDO<TAB>SUM<TAB>DESC<TAB>OPTS(\x1f-separated)<TAB>EXAMPLES(\x1f-separated)<TAB>GROUP
+	catalog_records() {
+		catalog | awk -v US=$'\x1f' '
+			function flush() { if (cmd != "") print cmd "\t" sudo "\t" sum "\t" desc "\t" opts "\t" exs "\t" group; cmd = sudo = sum = desc = opts = exs = "" }
+			/^@group / { flush(); group = substr($0, 8); next }
+			/^@cmd / { flush(); cmd = substr($0, 6); next }
+			/^@sudo / { sudo = substr($0, 7); next }
+			/^@sum / { sum = substr($0, 6); next }
+			/^@desc / { desc = substr($0, 7); next }
+			/^@opt / { opts = opts (opts == "" ? "" : US) substr($0, 6); next }
+			/^@ex / { exs = exs (exs == "" ? "" : US) substr($0, 5); next }
+			END { flush() }'
+	}
+	help_detail() {
+		local q="$1" found=0 cmd sudo sum desc opts exs group o
+		q="${q#"$APP "}"
+		while IFS=$'\t' read -r cmd sudo sum desc opts exs group; do
+			[ "$cmd" = "$q" ] || [[ "$cmd" == "$q "* ]] || continue
+			found=1
+			printf '\n%s%s %s%s' "$C_B" "$APP" "$cmd" "$C_0"
+			[ "$sudo" = yes ] && printf '   (needs sudo)'
+			printf '\n  %s\n' "$sum"
+			[ -z "$desc" ] || printf '%s\n' "$desc" | fold -s -w 86 | sed 's/^/  /'
+			if [ -n "$opts" ]; then
+				printf '  Options:\n'
+				while IFS= read -r o; do printf '    %-14s %s\n' "${o%% :: *}" "${o#* :: }"; done < <(tr $'\x1f' '\n' <<<"$opts")
+			fi
+			printf '  Example:\n'
+			tr $'\x1f' '\n' <<<"$exs" | sed 's/^/    /'
+		done < <(catalog_records)
+		[ "$found" -eq 1 ] || die "Unknown command: $q. See: $APP help"
+		echo
+	}
+	anchor() { tr 'A-Z' 'a-z' <<<"$1" | tr -cd 'a-z0-9 _-' | tr ' ' '-'; }
+	help_markdown() {
+		local cmd sudo sum desc opts exs group last="" o e
+		cat <<EOF
+# Fleetwatch server commands
+
+\`fleetwatch\` runs, checks, fixes, updates and removes the Fleetwatch central server
+(\`ops-server\`) on a Linux VPS with systemd. The installer puts it in
+\`/usr/local/bin/fleetwatch\`, with bash completion.
+
+- Commands marked **sudo: yes** change the system or read the settings file: run them
+  with \`sudo\`. Without it they say so instead of failing halfway.
+- Every command that deletes or replaces something asks first, and backs up first.
+  Add \`--yes\` to answer yes in scripts.
+- Settings are read from \`/etc/ops-server.env\`; the data lives in \`/var/lib/ops-server\`,
+  backups in \`/var/lib/ops-server/backups\`.
+
+This file is generated from the helper itself (\`fleetwatch help --markdown\`), so it
+always lists exactly what \`fleetwatch help\` lists.
+
+## Contents
+
+EOF
+		while IFS=$'\t' read -r cmd sudo sum desc opts exs group; do
+			if [ "$group" != "$last" ]; then
+				printf -- '- [%s](#%s)\n' "$group" "$(anchor "$group")"
+				last="$group"
+			fi
+			printf -- '  - [`%s %s`](#%s)\n' "$APP" "$cmd" "$(anchor "$APP $cmd")"
+		done < <(catalog_records)
+		last=""
+		while IFS=$'\t' read -r cmd sudo sum desc opts exs group; do
+			if [ "$group" != "$last" ]; then
+				printf '\n## %s\n' "$group"
+				last="$group"
+			fi
+			printf '\n### `%s %s`\n\n%s.' "$APP" "$cmd" "$sum"
+			[ -z "$desc" ] || printf ' %s' "$desc"
+			printf '\n\n- **sudo:** %s\n' "$sudo"
+			if [ -n "$opts" ]; then
+				printf -- '- **Options:**\n'
+				while IFS= read -r o; do printf -- '  - `%s`: %s\n' "${o%% :: *}" "${o#* :: }"; done < <(tr $'\x1f' '\n' <<<"$opts")
+			else
+				printf -- '- **Options:** none\n'
+			fi
+			while IFS= read -r e; do printf '\n```bash\n%s\n```\n' "$e"; done < <(tr $'\x1f' '\n' <<<"$exs")
+		done < <(catalog_records)
+	}
+
+	cmd_completion() {
+		local words
+		words="$(catalog_records | cut -f1 | awk '{ print $1 }' | sort -u | tr '\n' ' ')"
+		cat <<EOF
+# bash completion for fleetwatch (generated by: fleetwatch completion)
+_fleetwatch() {
+	local cur="\${COMP_WORDS[COMP_CWORD]}" cmd="\${COMP_WORDS[1]:-}" sub="\${COMP_WORDS[2]:-}"
+	if [ "\$COMP_CWORD" -eq 1 ]; then
+		COMPREPLY=(\$(compgen -W "$words" -- "\$cur"))
+		return
+	fi
+	local keys="$KNOWN_KEYS"
+	case "\$cmd" in
+	help) COMPREPLY=(\$(compgen -W "$words --markdown" -- "\$cur")) ;;
+	status) COMPREPLY=(\$(compgen -W "--json" -- "\$cur")) ;;
+	health) COMPREPLY=(\$(compgen -W "--quiet" -- "\$cur")) ;;
+	logs) COMPREPLY=(\$(compgen -W "--since --errors --export --no-follow" -- "\$cur")) ;;
+	config)
+		if [ "\$COMP_CWORD" -eq 2 ]; then COMPREPLY=(\$(compgen -W "show get set unset check" -- "\$cur"))
+		elif [ "\$COMP_CWORD" -eq 3 ]; then case "\$sub" in get | set | unset) COMPREPLY=(\$(compgen -W "\$keys" -- "\$cur")) ;; esac; fi ;;
+	domain) [ "\$COMP_CWORD" -eq 2 ] && COMPREPLY=(\$(compgen -W "set" -- "\$cur")) || COMPREPLY=(\$(compgen -W "--only" -- "\$cur")) ;;
+	port) [ "\$COMP_CWORD" -eq 2 ] && COMPREPLY=(\$(compgen -W "set random" -- "\$cur")) ;;
+	update) COMPREPLY=(\$(compgen -W "--check --force" -- "\$cur")) ;;
+	autoupdate) [ "\$COMP_CWORD" -eq 2 ] && COMPREPLY=(\$(compgen -W "on off status" -- "\$cur")) ;;
+	backup) [ "\$COMP_CWORD" -eq 2 ] && COMPREPLY=(\$(compgen -W "prune schedule" -- "\$cur")) ;;
+	db) [ "\$COMP_CWORD" -eq 2 ] && COMPREPLY=(\$(compgen -W "check vacuum" -- "\$cur")) ;;
+	restore | import | export | support-bundle) COMPREPLY=(\$(compgen -f -- "\$cur")) ;;
+	uninstall) COMPREPLY=(\$(compgen -W "--purge --no-backup" -- "\$cur")) ;;
+	esac
+}
+complete -F _fleetwatch fleetwatch
+EOF
+	}
+
+	# ------------------------------------------------------------------------- info
+	svc_state() { systemctl is-active "$SVC" 2>/dev/null || true; }
+	svc_since() { systemctl show "$SVC" -p ActiveEnterTimestamp --value 2>/dev/null || true; }
+	uptime_text() {
+		local s="$1" d h m
+		d=$((s / 86400)) h=$((s % 86400 / 3600)) m=$((s % 3600 / 60))
+		if [ "$d" -gt 0 ]; then echo "${d}d ${h}h"; elif [ "$h" -gt 0 ]; then echo "${h}h ${m}m"; else echo "${m}m $((s % 60))s"; fi
+	}
+	json_str() {
+		local s="${1//\\/\\\\}"
+		s="${s//\"/\\\"}"
+		printf '"%s"' "$s"
+	}
+	cmd_status() {
+		need_installed
+		local state enabled since secs=0 mem pid ver up=false latest=""
+		state="$(svc_state)"
+		enabled="$(systemctl is-enabled "$SVC" 2>/dev/null || true)"
+		since="$(svc_since)"
+		if [ "$state" = active ] && [ -n "$since" ]; then secs=$(($(date +%s) - $(date -d "$since" +%s))); fi
+		mem="$(systemctl show "$SVC" -p MemoryCurrent --value 2>/dev/null || true)"
+		[[ "$mem" =~ ^[0-9]+$ ]] || mem=""
+		pid="$(systemctl show "$SVC" -p MainPID --value 2>/dev/null || echo 0)"
+		healthy && up=true
+		ver="$(health_version || true)"
+		[ -n "$ver" ] || ver="$(installed_version)"
+		[ "$UPDATES_OFF" -eq 1 ] || latest="$(latest_tag || true)"
+		if [ "$JSON" -eq 1 ]; then
+			printf '{"service":%s,"enabled":%s,"healthy":%s,"version":%s,"latest":%s,"url":%s,"domain":%s,"listen":%s,"port":%s,"since":%s,"uptime_seconds":%s,"memory_bytes":%s,"pid":%s}\n' \
+				"$(json_str "$state")" "$([ "$enabled" = enabled ] && echo true || echo false)" "$up" "$(json_str "$ver")" "$(json_str "$latest")" \
+				"$(json_str "$PUBLIC_URL")" "$(json_str "$DOMAIN")" "$(json_str "$LISTEN")" "${PORT:-0}" "$(json_str "$since")" "$secs" "${mem:-null}" "${pid:-0}"
+		else
+			if [ "$state" = active ] && [ "$up" = true ]; then
+				ok "Fleetwatch is running and healthy"
+			elif [ "$state" = active ]; then
+				bad "Fleetwatch is running but does not answer its health check"
+				hint "fleetwatch logs 50"
+			else
+				bad "Fleetwatch is $state"
+				hint "sudo fleetwatch start"
+			fi
+			printf '  %-9s %s\n' "URL" "${PUBLIC_URL:-unknown}"
+			if [ -n "$latest" ] && ver_gt "$latest" "$ver"; then
+				printf '  %-9s v%s  (%s is available: sudo fleetwatch update)\n' "Version" "$ver" "$latest"
+			else
+				printf '  %-9s v%s\n' "Version" "$ver"
+			fi
+			[ "$state" != active ] || printf '  %-9s %s (since %s)\n' "Uptime" "$(uptime_text "$secs")" "$since"
+			printf '  %-9s %s (%s)\n' "Port" "$PORT" "$LISTEN"
+			[ -z "$mem" ] || printf '  %-9s %s\n' "Memory" "$(human "$mem")"
+			[ "${pid:-0}" = 0 ] || printf '  %-9s %s\n' "PID" "$pid"
+			printf '  %-9s %s\n' "On boot" "$enabled"
+		fi
+		[ "$state" = active ] && [ "$up" = true ]
+	}
+	cmd_health() {
+		local v
+		if healthy; then
+			v="$(health_version || true)"
+			[ "$QUIET" -eq 1 ] || ok "healthy (v$v, $HEALTH_URL)"
+			return 0
+		fi
+		[ "$QUIET" -eq 1 ] || bad "not healthy: no answer from $HEALTH_URL"
+		return 1
+	}
+	cmd_version() {
+		need_installed
+		local cur latest
+		cur="$(installed_version)"
+		echo "ops-server  v$cur"
+		echo "fleetwatch  ${FW_VERSION/#dev/dev (from the repository)}"
+		if [ "$UPDATES_OFF" -eq 1 ]; then
+			echo "latest      (update checks are off: OPS_UPDATE_SOURCE=off)"
+		elif latest="$(latest_tag)"; then
+			if ver_gt "$latest" "$cur"; then echo "latest      $latest  (update with: sudo fleetwatch update)"; else echo "latest      $latest  (up to date)"; fi
+		else
+			echo "latest      unknown (could not reach $SOURCE)"
+		fi
+	}
+	cmd_info() {
+		need_installed
+		local prev="none" nb=0 newest="" f
+		[ ! -x "$BIN.prev" ] || prev="$BIN.prev (v$("$BIN.prev" version 2>/dev/null || echo '?'))"
+		printf '%-14s %s\n' "Binary" "$BIN (v$(installed_version))"
+		printf '%-14s %s\n' "Previous" "$prev"
+		printf '%-14s %s\n' "Helper" "$HELPER ($FW_VERSION)"
+		printf '%-14s %s\n' "Service" "$SVC.service, user $SVC_USER, $(svc_state)"
+		printf '%-14s %s\n' "Settings" "$ENV_FILE$([ -r "$ENV_FILE" ] || echo '  (run with sudo to read it)')"
+		printf '%-14s %s\n' "URL" "${PUBLIC_URL:-unknown}"
+		printf '%-14s %s\n' "Domain" "${DOMAIN:-none}"
+		printf '%-14s %s\n' "Port" "$PORT ($LISTEN)"
+		if [ -r "$DATA" ] && [ -x "$DATA" ]; then
+			printf '%-14s %s\n' "Data" "$DATA ($(human "$(dir_size --exclude=backups "$DATA")"))"
+		else
+			printf '%-14s %s\n' "Data" "$DATA"
+		fi
+		if [ -r "$BACKUPS" ] && [ -x "$BACKUPS" ]; then
+			nb="$(backup_files | wc -l)"
+			f="$(backup_files | head -n1 || true)"
+			[ -z "$f" ] || newest=", newest $(date -r "$f" '+%Y-%m-%d %H:%M')"
+			printf '%-14s %s\n' "Backups" "$BACKUPS ($nb kept of $KEEP$newest)"
+		else
+			printf '%-14s %s\n' "Backups" "$BACKUPS"
+		fi
+		printf '%-14s %s\n' "Auto backup" "$(unit_enabled fleetwatch-backup.timer && echo "on ($(timer_calendar fleetwatch-backup))" || echo off)"
+		printf '%-14s %s\n' "Auto update" "$(unit_enabled fleetwatch-autoupdate.timer && echo "on ($(timer_calendar fleetwatch-autoupdate))" || echo off)"
+		printf '%-14s %s\n' "Proxy" "$([ "$PROXY" = caddy ] && echo "Caddy, site $SITE" || echo "none (your own)")"
+		printf '%-14s %s\n' "Releases" "$SOURCE$([ "$UPDATES_OFF" -eq 0 ] || echo ' (checks off)')"
+	}
+	cmd_ports() {
+		local out
+		out="$(ss -ltnpH 2>/dev/null || ss -ltnH)"
+		printf '%-10s %-24s %s\n' "WHAT" "LISTENS ON" "PROCESS"
+		local line addr proc
+		while read -r line; do
+			addr="$(awk '{ print $4 }' <<<"$line")"
+			proc="$(grep -o 'users:(("[^"]*"' <<<"$line" | cut -d'"' -f2 || true)"
+			if [ "${addr##*:}" = "$PORT" ]; then
+				printf '%-10s %-24s %s\n' "Fleetwatch" "$addr" "${proc:-?}"
+			elif [ "$proc" = caddy ]; then
+				printf '%-10s %-24s %s\n' "Caddy" "$addr" "$proc"
+			fi
+		done <<<"$out"
+		[ "$(id -u)" -eq 0 ] || echo "(process names need sudo)"
+		echo "Agents connect out to this server on 443 (HTTPS); no other port is needed."
+	}
+	cmd_disk() {
+		need_root
+		printf '%-18s %10s  %s\n' "Data" "$(human "$(dir_size --exclude=backups "$DATA")")" "$DATA"
+		printf '%-18s %10s  %s (%s files)\n' "Backups" "$(human "$(dir_size "$BACKUPS")")" "$BACKUPS" "$(backup_files | wc -l)"
+		printf '%-18s %10s  %s\n' "Journal (all)" "$(journalctl --disk-usage 2>/dev/null | grep -oE '[0-9.]+[KMGT]?B?' | head -n1)" "the server logs to the system journal"
+		printf '%-18s %10s  %s\n' "Binary" "$(human "$(dir_size "$BIN" "$BIN.prev")")" "$BIN (+ .prev)"
+		df -h "$DATA" | awk 'NR == 2 { printf "%-18s %10s  free of %s on %s (%s used)\n", "Disk", $4, $2, $6, $5 }'
+	}
+
+	# -------------------------------------------------------------------------- doctor
+	cmd_doctor() {
+		need_installed
+		local fails=0 warns=0 root=0 v x
+		[ "$(id -u)" -eq 0 ] && root=1
+		pass() { ok "$1"; }
+		fail() {
+			bad "$1"
+			shift
+			for x; do hint "$x"; done
+			fails=$((fails + 1))
+		}
+		note() {
+			warn "$1"
+			shift
+			for x; do hint "$x"; done
+			warns=$((warns + 1))
+		}
+		[ "$root" -eq 1 ] || note "Not running as root: some checks are skipped" "sudo fleetwatch doctor"
+
+		v="$("$BIN" version 2>/dev/null)" && pass "ops-server v$v installed at $BIN" || fail "$BIN does not run" "sudo fleetwatch update --force"
+		if unit_active "$SVC"; then pass "service $SVC is running"; else fail "service $SVC is $(svc_state)" "sudo fleetwatch start" "fleetwatch logs 50"; fi
+		if unit_enabled "$SVC"; then pass "starts on boot"; else fail "does not start on boot" "sudo fleetwatch enable"; fi
+		if healthy; then pass "health check OK ($HEALTH_URL)"; else fail "health check fails ($HEALTH_URL)" "fleetwatch logs 50" "sudo fleetwatch restart"; fi
+
+		local l
+		l="$(ss -ltnpH "sport = :$PORT" 2>/dev/null || true)"
+		if [ -z "$l" ]; then
+			fail "nothing listens on port $PORT" "sudo fleetwatch restart"
+		elif [ "$root" -eq 1 ] && [[ "$l" != *'"ops-server"'* ]]; then
+			fail "port $PORT is taken by another program: $(grep -o 'users:(("[^"]*"' <<<"$l" | cut -d'"' -f2)" "sudo fleetwatch port random"
+		else
+			pass "port $PORT is Fleetwatch's"
+		fi
+
+		if [ "$root" -eq 1 ]; then
+			if [ ! -f "$ENV_FILE" ]; then
+				fail "settings file $ENV_FILE is missing" "sudo fleetwatch repair"
+			else
+				local out
+				if out="$(check_env_file "$ENV_FILE" 2>&1)"; then
+					pass "settings file is complete and valid"
+					[ -z "$out" ] || printf '%s\n' "$out" | sed 's/^/  /'
+				else
+					fail "settings file has problems:" "sudo fleetwatch config check" "sudo fleetwatch config"
+					printf '%s\n' "$out" | sed 's/^/      /'
+				fi
+				[ "$(stat -c '%U:%G %a' "$ENV_FILE")" = "root:$SVC_USER 640" ] && pass "settings file is root:$SVC_USER 640" || fail "settings file is $(stat -c '%U:%G %a' "$ENV_FILE"), should be root:$SVC_USER 640" "sudo fleetwatch fix-permissions"
+			fi
+			if [ -d "$DATA" ] && [ "$(stat -c '%U %a' "$DATA")" = "$SVC_USER 700" ]; then pass "data directory $DATA is $SVC_USER, 700"; else fail "data directory $DATA has the wrong owner or mode" "sudo fleetwatch fix-permissions"; fi
+			if [ -z "$(envget OPS_SECRET_KEY)" ]; then
+				[ "$(stat -c '%U %a' "$DATA/secret.key" 2>/dev/null)" = "$SVC_USER 600" ] && pass "secret key is private (600)" || fail "secret key $DATA/secret.key is missing or readable by others" "sudo fleetwatch fix-permissions"
+			fi
+		fi
+
+		local avail pct
+		avail="$(df -Pk "$DATA" 2>/dev/null | awk 'NR == 2 { print $4 }' || true)"
+		pct="$(df -Pk "$DATA" 2>/dev/null | awk 'NR == 2 { sub("%", "", $5); print $5 }' || true)"
+		if [ -z "$avail" ]; then
+			note "cannot see the disk of $DATA"
+		elif [ "$avail" -lt 1048576 ] || [ "$pct" -ge 95 ]; then
+			fail "disk almost full: $(human $((avail * 1024))) free ($pct% used)" "sudo fleetwatch cleanup" "sudo fleetwatch disk"
+		elif [ "$pct" -ge 85 ]; then
+			note "disk is $pct% full ($(human $((avail * 1024))) free)" "sudo fleetwatch disk"
+		else
+			pass "disk space OK ($(human $((avail * 1024))) free)"
+		fi
+
+		if [ "$PROXY" != caddy ]; then
+			pass "Caddy not managed (FLEETWATCH_PROXY=none): your own proxy must send $DOMAIN to $LISTEN"
+		elif ! command -v caddy >/dev/null; then
+			fail "Caddy is not installed" "re-run the install command, or: sudo fleetwatch config set FLEETWATCH_PROXY none"
+		else
+			unit_active caddy && pass "Caddy is running" || fail "Caddy is not running" "sudo systemctl start caddy" "journalctl -u caddy -n 30"
+			if [ -f "$SITE" ]; then
+				[ "$(stat -c %a "$SITE")" = 644 ] && pass "Caddy site $SITE exists (644)" || fail "Caddy site $SITE is not 644" "sudo fleetwatch fix-permissions"
+				grep -qs "reverse_proxy $LISTEN" "$SITE" && pass "Caddy proxies to $LISTEN" || fail "Caddy site does not proxy to $LISTEN" "sudo fleetwatch repair"
+			else
+				fail "Caddy site $SITE is missing" "sudo fleetwatch repair"
+			fi
+			grep -qxsF "import $SITE" "$CADDYFILE" && pass "Caddyfile imports the site" || fail "$CADDYFILE has no 'import $SITE'" "sudo fleetwatch repair"
+			if [ "$root" -eq 1 ]; then
+				local vout
+				if vout="$(caddy_validate "$CADDYFILE" 2>&1)"; then pass "Caddy configuration is valid (checked as the caddy user)"; else
+					fail "Caddy configuration is invalid (checked as the caddy user)" "sudo -u caddy caddy validate --config $CADDYFILE --adapter caddyfile"
+					printf '%s\n' "$vout" | grep -iE 'error' | tail -n 2 | sed 's/^/      /' || true
+				fi
+			fi
+		fi
+
+		if is_domain "$DOMAIN"; then
+			local ips mine=0 ip lips
+			ips="$(getent ahosts "$DOMAIN" 2>/dev/null | awk '{ print $1 }' | sort -u | tr '\n' ' ' || true)"
+			lips=" $(ip -o addr show 2>/dev/null | awk '{ split($4, a, "/"); printf "%s ", a[1] }')"
+			for ip in $ips; do [[ "$lips" == *" $ip "* ]] && mine=1; done
+			local pub
+			pub="$(curl -fsS --max-time 8 "https://$DOMAIN/api/health" 2>/dev/null || true)"
+			if [ -z "$ips" ]; then
+				fail "DNS: $DOMAIN does not resolve" "add an A/AAAA record for $DOMAIN pointing at this server"
+			elif [ "$mine" -eq 1 ]; then
+				pass "DNS: $DOMAIN points here (${ips% })"
+			elif [[ "$pub" == *'"status":"ok"'* ]]; then
+				pass "DNS: $DOMAIN reaches this server through a proxy or NAT (${ips% })"
+			else
+				fail "DNS: $DOMAIN points to ${ips% }, not to this server" "point the A/AAAA record of $DOMAIN at this server"
+			fi
+			if [[ "$pub" == *'"status":"ok"'* ]]; then pass "https://$DOMAIN answers"; else fail "https://$DOMAIN does not answer" "fleetwatch https" "journalctl -u caddy -n 30"; fi
+			if cert_info "$DOMAIN"; then
+				if [ "$CERT_DAYS" -lt 7 ]; then
+					fail "HTTPS certificate expires in $CERT_DAYS days ($CERT_ISSUER)" "journalctl -u caddy | grep -i acme"
+				elif [ "$CERT_DAYS" -lt 20 ]; then
+					note "HTTPS certificate expires in $CERT_DAYS days; Caddy renews it about 30 days ahead" "journalctl -u caddy | grep -i acme"
+				else
+					pass "HTTPS certificate valid for $CERT_DAYS more days ($CERT_ISSUER)"
+				fi
+			else
+				fail "no valid HTTPS certificate on port 443 for $DOMAIN" "make sure DNS points here and ports 80 and 443 are open: sudo fleetwatch firewall"
+			fi
+		else
+			note "no public domain set (OPS_PUBLIC_URL=$PUBLIC_URL)" "sudo fleetwatch domain set ops.example.com"
+		fi
+
+		if [ "$root" -eq 1 ]; then
+			local fw
+			fw="$(firewall_state)"
+			case "$fw" in
+			open) pass "firewall lets ports 80 and 443 in" ;;
+			none) pass "no firewall active on this machine (check your cloud provider's)" ;;
+			*) fail "firewall blocks $fw" "sudo fleetwatch firewall" ;;
+			esac
+		fi
+
+		if [ -f "$UNIT_DIR/ops-server-update.path" ] && unit_active ops-server-update.path; then pass "one-click updates from the dashboard are set up"; else fail "one-click update helper (ops-server-update.path) is missing or stopped" "sudo fleetwatch repair"; fi
+		if [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)" = yes ]; then pass "clock is synchronized (2FA codes depend on it)"; else note "clock may not be synchronized; 2FA codes can fail" "sudo timedatectl set-ntp true"; fi
+
+		if [ "$root" -eq 1 ]; then
+			local newest age
+			newest="$(backup_files | head -n1 || true)"
+			if [ -z "$newest" ]; then
+				fail "no backups yet" "sudo fleetwatch backup" "sudo fleetwatch backup schedule 03:15"
+			else
+				age=$((($(date +%s) - $(date -r "$newest" +%s)) / 3600))
+				if [ "$age" -le 36 ]; then pass "newest backup is ${age}h old"; else fail "newest backup is $((age / 24)) days old" "sudo fleetwatch backup" "sudo fleetwatch backup schedule"; fi
+			fi
+			unit_enabled fleetwatch-backup.timer && pass "automatic backups are on ($(timer_calendar fleetwatch-backup))" || note "automatic backups are off" "sudo fleetwatch backup schedule 03:15"
+		fi
+
+		if [ "$UPDATES_OFF" -eq 1 ]; then
+			note "update checks are off (OPS_UPDATE_SOURCE=off)"
+		elif latest="$(latest_tag)"; then
+			if ver_gt "$latest" "${v:-0}"; then note "a newer release is available: $latest (installed v$v)" "fleetwatch changelog $latest" "sudo fleetwatch update"; else pass "up to date (v$v is the newest release)"; fi
+		else
+			note "could not check for a newer release ($SOURCE)"
+		fi
+
+		echo
+		if [ "$fails" -eq 0 ]; then ok "All checks passed$([ "$warns" -eq 0 ] || echo " ($warns note(s))")"; else bad "$fails check(s) failed, $warns note(s)"; fi
+		[ "$fails" -eq 0 ]
+	}
+	cert_info() { # DOMAIN → CERT_END CERT_ISSUER CERT_DAYS; asks this machine's Caddy (127.0.0.1:443)
+		local pem
+		pem="$(timeout 8 openssl s_client -connect 127.0.0.1:443 -servername "$1" </dev/null 2>/dev/null | openssl x509 2>/dev/null)" || return 1
+		[ -n "$pem" ] || return 1
+		openssl x509 -noout -checkhost "$1" <<<"$pem" 2>/dev/null | grep -q 'does match' || return 1
+		CERT_END="$(openssl x509 -noout -enddate <<<"$pem" | cut -d= -f2)"
+		CERT_ISSUER="$(openssl x509 -noout -issuer <<<"$pem" | sed -e 's/^issuer= *//' -e 's/.*O *= *\([^,]*\).*/\1/')"
+		CERT_SUBJECT="$(openssl x509 -noout -subject <<<"$pem" | sed 's/^subject= *//')"
+		CERT_DAYS=$((($(date -d "$CERT_END" +%s) - $(date +%s)) / 86400))
+	}
+	firewall_state() { # open | none | "ports 80, 443"
+		if command -v ufw >/dev/null && [[ "$(ufw status 2>/dev/null)" == "Status: active"* ]]; then
+			local st miss=""
+			st="$(ufw status 2>/dev/null)"
+			grep -qE '^(80|80/tcp|Caddy|WWW|WWW Full|Nginx Full|Apache Full)[[:space:]].*ALLOW' <<<"$st" || miss="80"
+			grep -qE '^(443|443/tcp|Caddy|WWW Secure|WWW Full|Nginx Full|Apache Full)[[:space:]].*ALLOW' <<<"$st" || miss="${miss:+$miss, }443"
+			[ -z "$miss" ] && echo open || echo "port(s) $miss in ufw"
+		elif command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+			local svcs
+			svcs=" $(firewall-cmd --list-services 2>/dev/null) $(firewall-cmd --list-ports 2>/dev/null) "
+			[[ "$svcs" == *" https "* || "$svcs" == *" 443/tcp "* ]] && echo open || echo "port 443 in firewalld"
+		elif command -v iptables >/dev/null && iptables -S INPUT 2>/dev/null | grep -qE '^-P INPUT (DROP|REJECT)'; then
+			iptables -S INPUT 2>/dev/null | grep -qE -- '--dport 443 .*-j ACCEPT' && echo open || echo "port 443 in iptables"
+		else
+			echo none
+		fi
+	}
+
+	# ------------------------------------------------------------------------ service
+	cmd_start() {
+		need_root
+		need_installed
+		systemctl start "$SVC"
+		if wait_health 30; then ok "Fleetwatch $(health_version) started"; else
+			bad "Started, but no health answer within 30 s"
+			hint "fleetwatch logs 50"
+			return 1
+		fi
+	}
+	cmd_stop() {
+		need_root
+		systemctl stop "$SVC"
+		ok "Fleetwatch stopped. Agents keep their logs until it is back: sudo fleetwatch start"
+	}
+	cmd_restart() {
+		need_root
+		need_installed
+		restart_app
+	}
+	cmd_enable() {
+		need_root
+		systemctl enable "$SVC" >/dev/null 2>&1
+		ok "Fleetwatch starts on boot"
+	}
+	cmd_disable() {
+		need_root
+		systemctl disable "$SVC" >/dev/null 2>&1
+		ok "Fleetwatch no longer starts on boot (it keeps running now; stop it with: sudo fleetwatch stop)"
+	}
+	cmd_logs() {
+		local n=100 since="" errors=0 file="" follow=1
+		while [ $# -gt 0 ]; do
+			case "$1" in
+			--since)
+				since="${2:?--since needs a time, e.g. \"1 hour ago\"}"
+				shift 2
+				;;
+			--errors) errors=1 && shift ;;
+			--export)
+				file="${2:?--export needs a file name}"
+				shift 2
+				;;
+			--no-follow) follow=0 && shift ;;
+			*)
+				[[ "$1" =~ ^[0-9]+$ ]] || die "Unknown logs option $1 (see: fleetwatch help logs)"
+				n="$1"
+				shift
+				;;
+			esac
+		done
+		if [ "$(id -u)" -ne 0 ] && ! id -nG | grep -qwE 'adm|systemd-journal|wheel'; then
+			warn "Your user may not see the system journal; if nothing shows, use: sudo fleetwatch $CMDLINE"
+		fi
+		local j=(journalctl -u "$SVC" --no-pager)
+		local filter=' (WARN|ERROR) |level=(WARN|ERROR)|panic:|fatal'
+		if [ -n "$file" ]; then
+			need_root
+			[ -n "$since" ] && j+=(--since "$since")
+			(umask 077 && "${j[@]}" | mask_text >"$file")
+			[ "$errors" -eq 0 ] || { grep -E "$filter" "$file" >"$file.tmp" || true; mv -f "$file.tmp" "$file"; }
+			ok "Saved $(wc -l <"$file") lines to $file (secrets masked)"
+			return
+		fi
+		if [ -n "$since" ]; then
+			j+=(--since "$since")
+			follow=0
+		else
+			j+=(-n "$n")
+		fi
+		[ -t 1 ] || follow=0
+		[ "$follow" -eq 0 ] || j+=(-f)
+		if [ "$errors" -eq 1 ]; then
+			# Warnings are rare: look further back than N lines to find the last ones.
+			[ -n "$since" ] || j=(journalctl -u "$SVC" --no-pager -n 20000 $([ "$follow" -eq 1 ] && echo -f))
+			"${j[@]}" | grep --line-buffered -E "$filter" || true
+		else
+			"${j[@]}"
+		fi
+	}
+
+	# -------------------------------------------------------------------------- config
+	cmd_config() {
+		local sub="${1:-edit}"
+		[ $# -eq 0 ] || shift
+		case "$sub" in
+		edit)
+			need_root
+			[ -f "$ENV_FILE" ] || die "$ENV_FILE does not exist: sudo fleetwatch repair"
+			local d ed="${VISUAL:-${EDITOR:-}}"
+			[ -n "$ed" ] || ed="$(command -v nano || command -v vim || command -v vi || true)"
+			[ -n "$ed" ] || die "No editor found: set EDITOR, e.g. sudo EDITOR=nano fleetwatch config"
+			d="$(tmpdir)"
+			cp -p "$ENV_FILE" "$d/ops-server.env"
+			while :; do
+				$ed "$d/ops-server.env"
+				if cmp -s "$d/ops-server.env" "$ENV_FILE"; then
+					echo "No changes."
+					return 0
+				fi
+				if check_env_file "$d/ops-server.env"; then break; fi
+				confirm "Edit again? (no discards your changes)"
+			done
+			local old_listen="$LISTEN" old_url="$PUBLIC_URL"
+			install -m 640 -o root -g "$SVC_USER" "$d/ops-server.env" "$ENV_FILE.fwnew"
+			mv -f "$ENV_FILE.fwnew" "$ENV_FILE"
+			ok "Saved $ENV_FILE"
+			load_env
+			if [ "$LISTEN" != "$old_listen" ] || [ "$PUBLIC_URL" != "$old_url" ]; then
+				caddy_sync || warn "Caddy was not updated; fix it with: sudo fleetwatch repair"
+			fi
+			if [ "$YES" -eq 1 ] || { [ -t 0 ] && read -r -p "Restart Fleetwatch now to apply? [Y/n] " a && [[ ! "$a" =~ ^[Nn] ]]; }; then restart_app; else echo "Apply later with: sudo fleetwatch restart"; fi
+			;;
+		show)
+			need_root
+			mask_env <"$ENV_FILE"
+			;;
+		get)
+			need_root
+			[ $# -eq 1 ] || die "Usage: sudo fleetwatch config get KEY"
+			grep -q "^$1=" "$ENV_FILE" || die "$1 is not set"
+			envget "$1"
+			echo
+			;;
+		set)
+			need_root
+			[ $# -eq 2 ] || die "Usage: sudo fleetwatch config set KEY VALUE"
+			local k="$1" v="$2" msg
+			case "$k" in
+			OPS_LISTEN) die "Change the port with: sudo fleetwatch port set N (it also updates Caddy)" ;;
+			OPS_PUBLIC_URL)
+				local h
+				h="$(url_host "$v")"
+				if [ "$PROXY" = caddy ] && is_domain "$h" && [[ "$v" == https://* ]]; then
+					cmd_domain set "$h"
+					return
+				fi
+				;;
+			OPS_DATA_DIR) die "Moving the data directory is not supported here: stop, move it, then edit with: sudo fleetwatch config" ;;
+			esac
+			msg="$(validate_kv "$k" "$v")" || die "$msg"
+			[[ " $KNOWN_KEYS " == *" $k "* ]] || confirm "$k is not a setting Fleetwatch knows. Save it anyway?"
+			env_set "$k" "$v"
+			ok "Saved $k$(is_secret_key "$k" && echo ' (****)' || echo "=$v")"
+			load_env
+			case "$k" in
+			FLEETWATCH_*) [ "$k" != FLEETWATCH_PROXY ] && [ "$k" != FLEETWATCH_DOMAIN_ALIASES ] || caddy_sync ;;
+			*) restart_app ;;
+			esac
+			;;
+		unset)
+			need_root
+			[ $# -eq 1 ] || die "Usage: sudo fleetwatch config unset KEY"
+			[[ " $REQUIRED_KEYS " != *" $1 "* ]] || die "$1 is required and cannot be removed; change it with: sudo fleetwatch config set $1 VALUE"
+			grep -q "^$1=" "$ENV_FILE" || {
+				ok "$1 was not set"
+				return 0
+			}
+			env_unset "$1"
+			ok "Removed $1"
+			load_env
+			case "$1" in FLEETWATCH_*) caddy_sync ;; *) restart_app ;; esac
+			;;
+		check)
+			need_root
+			if check_env_file "$ENV_FILE"; then ok "$ENV_FILE is complete and valid"; else return 1; fi
+			;;
+		*) die "Unknown: config $sub (show, get, set, unset, check; or no word to edit)" ;;
+		esac
+	}
+
+	# ---------------------------------------------------------------- domain / network
+	cmd_domain() {
+		if [ "${1:-}" != set ]; then
+			[ $# -eq 0 ] || die "Usage: fleetwatch domain   or   sudo fleetwatch domain set NEW"
+			[ -n "$DOMAIN" ] && echo "$DOMAIN" || die "No domain set"
+			local al
+			al="$(envget FLEETWATCH_DOMAIN_ALIASES)"
+			[ -z "$al" ] || echo "(also served: ${al//,/, })"
+			return
+		fi
+		shift
+		need_root
+		need_installed
+		local new="" only=0
+		while [ $# -gt 0 ]; do
+			case "$1" in --only) only=1 ;; *) new="$1" ;; esac
+			shift
+		done
+		new="${new#https://}"
+		new="${new%/}"
+		is_domain "$new" || die "Not a domain name: $new"
+		local old="$DOMAIN" aliases old_aliases
+		old_aliases="$(envget FLEETWATCH_DOMAIN_ALIASES)"
+		aliases="$old_aliases"
+		if [ "$only" -eq 1 ]; then
+			aliases=""
+		elif is_domain "$old" && [ "$old" != "$new" ]; then
+			[[ ",$aliases," == *",$old,"* ]] || aliases="${aliases:+$aliases,}$old"
+		fi
+		aliases="$(tr ',' '\n' <<<"$aliases" | grep -vxF "$new" | grep -v '^$' | paste -sd, - || true)"
+		if [ "$new" = "$old" ] && [ "$aliases" = "$old_aliases" ]; then
+			ok "The domain is already $new"
+			return
+		fi
+		local ips
+		ips="$(getent ahosts "$new" 2>/dev/null | awk '{ print $1 }' | sort -u | tr '\n' ' ' || true)"
+		[ -n "$ips" ] || warn "$new does not resolve yet: Caddy gets its certificate once it points here"
+		confirm "Serve the dashboard at https://$new${aliases:+ (still also at ${aliases//,/, })}?"
+		local old_url="$PUBLIC_URL"
+		env_set OPS_PUBLIC_URL "https://$new"
+		if [ -n "$aliases" ]; then env_set FLEETWATCH_DOMAIN_ALIASES "$aliases"; else env_unset FLEETWATCH_DOMAIN_ALIASES; fi
+		load_env
+		if ! caddy_sync; then
+			env_set OPS_PUBLIC_URL "$old_url"
+			if [ -n "$old_aliases" ]; then env_set FLEETWATCH_DOMAIN_ALIASES "$old_aliases"; else env_unset FLEETWATCH_DOMAIN_ALIASES; fi
+			die "Nothing changed: the settings were put back."
+		fi
+		restart_app || true
+		ok "The dashboard is at https://$new"
+		if [ -n "$aliases" ]; then
+			warn "Agents keep using the address they were installed with, so ${aliases//,/, } still works."
+			hint "re-run the agent install command (Servers → Add server) on each VPS, then: sudo fleetwatch domain set $new --only"
+		fi
+	}
+	port_free() { [ -z "$(ss -ltnH "sport = :$1" 2>/dev/null)" ]; }
+	random_port() {
+		local p i
+		for i in $(seq 1 300); do
+			p=$((20000 + RANDOM % 20000))
+			port_free "$p" && {
+				echo "$p"
+				return 0
+			}
+		done
+		return 1
+	}
+	cmd_port() {
+		local sub="${1:-}" n
+		case "$sub" in
+		"")
+			echo "$PORT"
+			return
+			;;
+		set)
+			[ $# -eq 2 ] || die "Usage: sudo fleetwatch port set N"
+			n="$2"
+			;;
+		random)
+			need_root
+			n="$(random_port)" || die "No free port found between 20000 and 39999"
+			;;
+		*) die "Usage: fleetwatch port | sudo fleetwatch port set N | sudo fleetwatch port random" ;;
+		esac
+		need_root
+		need_installed
+		[[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge 1024 ] && [ "$n" -le 65535 ] || die "The port must be a number from 1024 to 65535"
+		if [ "$n" = "$PORT" ]; then
+			ok "Fleetwatch already uses port $n"
+			return
+		fi
+		port_free "$n" || die "Port $n is in use: $(ss -ltnpH "sport = :$n" | grep -o 'users:(("[^"]*"' | cut -d'"' -f2 | head -n1)"
+		confirm "Move Fleetwatch from port $PORT to $n? It restarts (a few seconds)."
+		local old="$LISTEN" new="${LISTEN%:*}:$n" d pairs=()
+		env_set OPS_LISTEN "$new"
+		load_env
+		if ! restart_app; then
+			env_set OPS_LISTEN "$old"
+			load_env
+			restart_app || true
+			die "Fleetwatch did not come up on port $n; it is back on ${old##*:}."
+		fi
+		d="$(tmpdir)"
+		if status_site_for "$new" "$d/status"; then pairs+=("$STATUS_SITE=$d/status"); fi
+		if ! caddy_sync "${pairs[@]+"${pairs[@]}"}"; then
+			env_set OPS_LISTEN "$old"
+			load_env
+			restart_app || true
+			die "Caddy could not be switched to port $n; Fleetwatch is back on ${old##*:}."
+		fi
+		ok "Fleetwatch now listens on $new$(caddy_managed && echo ', and Caddy proxies to it')"
+	}
+	cmd_https() {
+		is_domain "$DOMAIN" || die "No domain set: sudo fleetwatch domain set ops.example.com"
+		if cert_info "$DOMAIN"; then
+			ok "HTTPS certificate for $DOMAIN"
+			printf '  %-9s %s\n' "Issuer" "$CERT_ISSUER" "Subject" "$CERT_SUBJECT" "Expires" "$CERT_END ($CERT_DAYS days left)"
+			[ "$CERT_DAYS" -ge 20 ] || warn "Caddy renews certificates about 30 days before they expire; check: journalctl -u caddy | grep -i acme"
+		else
+			bad "No valid certificate for $DOMAIN on this machine's port 443"
+			hint "sudo fleetwatch doctor (DNS, Caddy and firewall)"
+			hint "journalctl -u caddy -n 50 | grep -i -e acme -e tls"
+			return 1
+		fi
+	}
+	cmd_firewall() {
+		need_root
+		local st
+		st="$(firewall_state)"
+		if [ "$st" = none ]; then
+			ok "No firewall is active on this machine: ports 80 and 443 are reachable (check your cloud provider's firewall too)"
+			return
+		fi
+		if [ "$st" = open ]; then
+			ok "The firewall already lets ports 80 and 443 in"
+			return
+		fi
+		confirm "Open ports 80 and 443 (HTTP and HTTPS, for Caddy) in the firewall?"
+		if command -v ufw >/dev/null && [[ "$(ufw status)" == "Status: active"* ]]; then
+			ufw allow 80/tcp >/dev/null && ufw allow 443/tcp >/dev/null && ufw allow 443/udp >/dev/null
+			ok "ufw now allows 80/tcp, 443/tcp and 443/udp (HTTP/3)"
+		elif command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+			firewall-cmd --permanent --add-service=http --add-service=https >/dev/null && firewall-cmd --reload >/dev/null
+			ok "firewalld now allows http and https"
+		else
+			local p
+			for p in 80 443; do iptables -C INPUT -p tcp --dport "$p" -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport "$p" -j ACCEPT; done
+			ok "iptables now accepts ports 80 and 443"
+			command -v netfilter-persistent >/dev/null && netfilter-persistent save >/dev/null 2>&1 && ok "saved with netfilter-persistent" || warn "These iptables rules are lost on reboot unless you save them (apt install iptables-persistent)"
+		fi
+		echo "Fleetwatch's own port ($PORT) stays on loopback and is never opened."
+	}
+
+	# ------------------------------------------------------------------------- updates
+	cmd_update() {
+		local want="" check=0 force=0
+		while [ $# -gt 0 ]; do
+			case "$1" in
+			--check) check=1 ;;
+			--force) force=1 ;;
+			v[0-9]*.[0-9]*.[0-9]*) want="$1" ;;
+			[0-9]*.[0-9]*.[0-9]*) want="v$1" ;;
+			*) die "Unknown update option $1 (see: fleetwatch help update)" ;;
+			esac
+			shift
+		done
+		need_installed
+		local cur latest
+		cur="$(installed_version)"
+		if [ "$check" -eq 1 ]; then
+			latest="$(latest_tag)" || die "Could not reach $SOURCE"
+			if ver_gt "$latest" "$cur"; then
+				warn "$latest is available (installed v$cur): sudo fleetwatch update"
+			else
+				ok "v$cur is the newest release"
+			fi
+			return
+		fi
+		need_root
+		if [ "$AUTO" -eq 1 ] && [ "$UPDATES_OFF" -eq 1 ]; then
+			echo "Update checks are off (OPS_UPDATE_SOURCE=off); nothing to do."
+			return
+		fi
+		lock
+		if [ -z "$want" ]; then want="$(latest_tag)" || die "Could not find the newest release at $SOURCE"; fi
+		if [ "$want" = "v$cur" ] && [ "$force" -eq 0 ]; then
+			ok "v$cur is installed already${AUTO:+}"
+			return
+		fi
+		local skip="$BACKUPS/.failed-update"
+		if [ "$AUTO" -eq 1 ] && [ "$(cat "$skip" 2>/dev/null)" = "$want" ]; then
+			echo "$want failed before and was rolled back; not trying it again automatically."
+			return
+		fi
+		if ver_gt "v$cur" "$want"; then
+			[ "$AUTO" -eq 0 ] || return 0
+			confirm "Downgrade from v$cur to $want? The database may have been changed by v$cur; a backup is taken first."
+		fi
+		local a d name
+		a="$(arch)"
+		name="ops-server-linux-$a"
+		d="$(tmpdir)"
+		echo "Downloading $want ($name)…"
+		download "$SOURCE/download/$want/$name" "$d/$name" || die "Download failed: $SOURCE/download/$want/$name"
+		download "$SOURCE/download/$want/SHA256SUMS" "$d/SHA256SUMS" || die "Could not download the release's checksums"
+		verify_sum "$d/$name" "$d/SHA256SUMS" "$name" || exit 1
+		ok "SHA-256 checksum matches"
+		chmod +x "$d/$name"
+		local got
+		got="$("$d/$name" version 2>/dev/null || true)"
+		[ "v$got" = "$want" ] || die "The downloaded binary reports version '$got', expected ${want#v}; not installed."
+		ok "binary reports v$got"
+		local bk
+		bk="$(do_backup backup "pre-update-$want")"
+		ok "backup: $bk"
+		[ ! -f "$BIN.prev" ] || cp -a "$BIN.prev" "$d/prev" # if this update fails, rollback still goes to the version before
+		cp -a "$BIN" "$BIN.prev"
+		install -m 0755 -o root -g root "$d/$name" "$BIN.fwnew"
+		mv -f "$BIN.fwnew" "$BIN"
+		echo "Restarting on $want…"
+		if restart_app "$want"; then
+			rm -f "$skip"
+			ok "Updated v$cur → $want (the previous version is kept for: sudo fleetwatch rollback)"
+			update_helper_from "$want" "$d" || true
+			return 0
+		fi
+		cp -a "$BIN.prev" "$BIN.fwnew"
+		mv -f "$BIN.fwnew" "$BIN"
+		if [ -f "$d/prev" ]; then mv -f "$d/prev" "$BIN.prev"; else rm -f "$BIN.prev"; fi
+		echo "$want" >"$skip"
+		echo "Rolling back to v$cur…"
+		if restart_app "v$cur"; then
+			bad "$want did not become healthy within 30 s, so it was rolled back: v$cur is running again"
+		else
+			bad "$want failed and v$cur does not answer either. Restore the backup: sudo fleetwatch restore $(basename "$bk")"
+		fi
+		hint "see what happened: fleetwatch logs --since \"10 minutes ago\""
+		return 1
+	}
+	update_helper_from() { # TAG DIR: install the release's fleetwatch helper, if it has one
+		download "$SOURCE/download/$1/fleetwatch" "$2/fleetwatch" 2>/dev/null || return 1
+		verify_sum "$2/fleetwatch" "$2/SHA256SUMS" fleetwatch >/dev/null || return 1
+		bash -n "$2/fleetwatch" || return 1
+		cmp -s "$2/fleetwatch" "$HELPER" && return 0
+		install -m 0755 -o root -g root "$2/fleetwatch" "$HELPER.fwnew"
+		mv -f "$HELPER.fwnew" "$HELPER"
+		"$HELPER" completion >"$COMPLETION" 2>/dev/null || true
+		ok "fleetwatch helper updated to $1"
+	}
+	gh_repo() { [[ "$SOURCE" =~ ^https://github\.com/([^/]+)/([^/]+)/releases$ ]] && printf '%s/%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"; }
+	cmd_releases() {
+		local n="${1:-10}" repo json cur tag date
+		[[ "$n" =~ ^[0-9]+$ ]] || die "Usage: fleetwatch releases [N]"
+		repo="$(gh_repo)" || die "Releases can be listed only from GitHub (OPS_UPDATE_SOURCE is $SOURCE)"
+		json="$(curl -fsSL --max-time 15 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$repo/releases?per_page=$n")" || die "Could not reach GitHub"
+		cur="v$(installed_version)"
+		while IFS=$'\t' read -r tag date; do
+			[ -n "$tag" ] || continue
+			if [ "$tag" = "$cur" ]; then printf '%s* %-10s %s  (installed)%s\n' "$C_OK" "$tag" "$date" "$C_0"; else printf '  %-10s %s\n' "$tag" "$date"; fi
+		done < <(paste <(grep -o '"tag_name": *"[^"]*"' <<<"$json" | cut -d'"' -f4) <(grep -o '"published_at": *"[^"]*"' <<<"$json" | cut -d'"' -f4 | cut -c1-10))
+		echo "Install one with: sudo fleetwatch update vX.Y.Z"
+	}
+	cmd_changelog() {
+		local repo url json
+		repo="$(gh_repo)" || die "Release notes come from GitHub (OPS_UPDATE_SOURCE is $SOURCE)"
+		if [ -n "${1:-}" ]; then url="https://api.github.com/repos/$repo/releases/tags/v${1#v}"; else url="https://api.github.com/repos/$repo/releases/latest"; fi
+		json="$(curl -fsSL --max-time 15 -H 'Accept: application/vnd.github+json' "$url")" || die "No such release: ${1:-latest}"
+		if command -v python3 >/dev/null; then
+			python3 -c 'import json, sys
+r = json.load(sys.stdin)
+print(r.get("tag_name", ""), (r.get("published_at") or "")[:10])
+print()
+print((r.get("body") or "(no notes)").strip())' <<<"$json"
+		else
+			grep -o '"html_url": *"[^"]*releases/tag[^"]*"' <<<"$json" | cut -d'"' -f4
+		fi
+	}
+	cmd_rollback() {
+		need_root
+		need_installed
+		[ -x "$BIN.prev" ] || die "No previous version is kept ($BIN.prev). Install a specific one: sudo fleetwatch update vX.Y.Z"
+		local cur prev
+		cur="$(installed_version)"
+		prev="$("$BIN.prev" version 2>/dev/null)" || die "$BIN.prev does not run"
+		confirm "Go back from v$cur to v$prev? A backup is taken first."
+		lock
+		ok "backup: $(do_backup backup "pre-rollback")"
+		cp -a "$BIN" "$BIN.swap"
+		cp -a "$BIN.prev" "$BIN.fwnew"
+		mv -f "$BIN.fwnew" "$BIN"
+		mv -f "$BIN.swap" "$BIN.prev"
+		if restart_app "v$prev"; then
+			ok "Rolled back to v$prev (v$cur is kept: run rollback again to return to it)"
+		else
+			return 1
+		fi
+	}
+	cmd_autoupdate() {
+		case "${1:-status}" in
+		status)
+			if unit_enabled fleetwatch-autoupdate.timer; then
+				ok "Automatic updates are on ($(timer_calendar fleetwatch-autoupdate), next: $(next_run fleetwatch-autoupdate))"
+			else
+				echo "Automatic updates are off. Turn them on: sudo fleetwatch autoupdate on"
+			fi
+			;;
+		on)
+			need_root
+			local cal
+			cal="$(calendar_of "${2:-04:30}")"
+			set_timer fleetwatch-autoupdate "Fleetwatch automatic update" "$HELPER update --yes --auto" "$cal" 1h
+			ok "Automatic updates are on ($cal, within an hour of it). A release that fails is rolled back and not retried."
+			;;
+		off)
+			need_root
+			systemctl disable --now fleetwatch-autoupdate.timer >/dev/null 2>&1 || true
+			ok "Automatic updates are off"
+			;;
+		*) die "Usage: fleetwatch autoupdate [on [TIME]|off|status]" ;;
+		esac
+	}
+
+	# ---------------------------------------------------------------------------- data
+	cmd_backup() {
+		case "${1:-}" in
+		prune)
+			shift
+			cmd_backup_prune "$@"
+			return
+			;;
+		schedule)
+			shift
+			cmd_backup_schedule "$@"
+			return
+			;;
+		"") ;;
+		*) die "Usage: sudo fleetwatch backup [prune [KEEP] | schedule [TIME|off]]" ;;
+		esac
+		need_root
+		need_installed
+		lock
+		local f
+		f="$(do_backup backup)"
+		[ "$QUIET" -eq 1 ] || ok "Backup written: $f ($(human "$(stat -c %s "$f")"))"
+		if [ -n "$(envget OPS_SECRET_KEY)" ]; then warn "OPS_SECRET_KEY is set in $ENV_FILE and is not in backups: keep it safe, or use: sudo fleetwatch export"; fi
+		[ "$AUTO" -eq 0 ] || YES=1 cmd_backup_prune "$KEEP" >/dev/null
+	}
+	cmd_backups() {
+		need_root
+		local f any=0
+		while IFS= read -r f; do
+			[ -n "$f" ] || continue
+			any=1
+			printf '%-62s %9s  %s\n' "$(basename "$f")" "$(human "$(stat -c %s "$f")")" "$(date -r "$f" '+%Y-%m-%d %H:%M')"
+		done < <(backup_files)
+		[ "$any" -eq 1 ] || echo "No backups yet in $BACKUPS. Make one: sudo fleetwatch backup"
+	}
+	cmd_backup_prune() {
+		need_root
+		local keep="${1:-$KEEP}" old
+		[[ "$keep" =~ ^[1-9][0-9]*$ ]] || die "KEEP must be a number of backups (1 or more)"
+		old="$(backup_files | tail -n +$((keep + 1)))"
+		if [ -z "$old" ]; then
+			ok "Nothing to prune: $(backup_files | wc -l) backup(s), keeping $keep"
+			return
+		fi
+		echo "These backups will be deleted (the newest $keep are kept):"
+		sed 's#.*/#  #' <<<"$old"
+		confirm "Delete $(wc -l <<<"$old") backup(s)?"
+		while IFS= read -r f; do rm -f "$f"; done <<<"$old"
+		ok "Deleted $(wc -l <<<"$old") old backup(s)"
+	}
+	cmd_backup_schedule() {
+		case "${1:-}" in
+		"")
+			if unit_enabled fleetwatch-backup.timer; then
+				ok "Automatic backup: $(timer_calendar fleetwatch-backup), keeping the newest $KEEP (next: $(next_run fleetwatch-backup))"
+			else
+				echo "Automatic backups are off. Turn them on: sudo fleetwatch backup schedule 03:15"
+			fi
+			;;
+		off)
+			need_root
+			systemctl disable --now fleetwatch-backup.timer >/dev/null 2>&1 || true
+			ok "Automatic backups are off"
+			;;
+		*)
+			need_root
+			local cal
+			cal="$(calendar_of "$1")"
+			set_timer fleetwatch-backup "Fleetwatch automatic backup" "$HELPER backup --yes --auto --quiet" "$cal" 10m
+			ok "Automatic backup at $cal, keeping the newest $KEEP (change: sudo fleetwatch config set FLEETWATCH_BACKUP_KEEP N)"
+			;;
+		esac
+	}
+	cmd_restore() {
+		need_root
+		need_installed
+		[ $# -eq 1 ] || die "Usage: sudo fleetwatch restore FILE (see: sudo fleetwatch backups)"
+		local f v pre
+		f="$(resolve_archive "$1")"
+		v="$(archive_meta "$f" version)"
+		echo "Backup: $(basename "$f") (Fleetwatch v${v:-?}, $(archive_meta "$f" created))"
+		[ -z "$v" ] || ! ver_gt "$v" "$(installed_version)" || warn "It was made by a newer version (v$v) than the installed one; update first: sudo fleetwatch update v$v"
+		confirm "Replace the current data with this backup? The current data is backed up first."
+		lock
+		pre="$(do_backup backup pre-restore)"
+		ok "Current data saved: $pre"
+		restore_data "$f"
+		systemctl start "$SVC"
+		if wait_health 30; then ok "Restored $(basename "$f"); Fleetwatch $(health_version) is up"; else
+			bad "Restored, but Fleetwatch does not answer. Undo with: sudo fleetwatch restore $(basename "$pre")"
+			return 1
+		fi
+	}
+	cmd_export() {
+		need_root
+		need_installed
+		[ $# -eq 1 ] || die "Usage: sudo fleetwatch export FILE"
+		local out="$1"
+		[[ "$out" == /* ]] || out="$PWD/$out"
+		[[ "$out" == *.tar.gz ]] || out="$out.tar.gz"
+		[ ! -e "$out" ] || die "$out exists already"
+		lock
+		do_backup export "" "$out" >/dev/null
+		ok "Exported data and settings to $out ($(human "$(stat -c %s "$out")"), mode 600)"
+		warn "It contains secrets (the secret key, password hashes, notification credentials): keep it safe."
+		echo "On the new server: install Fleetwatch, copy the file over, then: sudo fleetwatch import $(basename "$out")"
+	}
+	cmd_import() {
+		need_root
+		need_installed
+		[ $# -eq 1 ] || die "Usage: sudo fleetwatch import FILE"
+		local f kind v line k val
+		f="$(resolve_archive "$1")"
+		kind="$(archive_meta "$f" kind)"
+		v="$(archive_meta "$f" version)"
+		echo "Import: $(basename "$f") ($kind from $(archive_meta "$f" host), Fleetwatch v${v:-?})"
+		[ -z "$v" ] || ! ver_gt "$v" "$(installed_version)" || die "It was made by v$v, newer than the installed v$(installed_version): update first: sudo fleetwatch update v$v"
+		confirm "Replace this server's data$([ "$kind" = export ] && echo ' and settings') with it?"
+		lock
+		if [ -f "$DATA/ops.db" ]; then ok "Current data saved: $(do_backup backup pre-import)"; fi
+		restore_data "$f"
+		if [ "$kind" = export ] && tar -tzf "$f" settings/ops-server.env >/dev/null 2>&1; then
+			local d
+			d="$(tmpdir)"
+			tar -C "$d" -xzf "$f" settings/ops-server.env
+			while IFS= read -r line || [ -n "$line" ]; do
+				[[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || continue
+				k="${line%%=*}" val="${line#*=}"
+				case "$val" in \'*\' | \"*\") val="${val:1:${#val}-2}" ;; esac
+				case "$k" in OPS_LISTEN | OPS_DATA_DIR) continue ;; esac # this machine's own
+				env_set "$k" "$val"
+			done <"$d/settings/ops-server.env"
+			ok "Settings imported (this server keeps its own port and data directory)"
+			load_env
+			caddy_sync || warn "Caddy was not updated; fix it with: sudo fleetwatch repair"
+		fi
+		systemctl start "$SVC"
+		if wait_health 30; then ok "Imported; Fleetwatch $(health_version) is up at ${PUBLIC_URL:-$HEALTH_URL}"; else
+			bad "Imported, but Fleetwatch does not answer: fleetwatch logs 50"
+			return 1
+		fi
+		[ "$kind" = export ] && is_domain "$DOMAIN" && echo "Point $DOMAIN's DNS at this server; agents reconnect by themselves once it does."
+		return 0
+	}
+	cmd_db() {
+		need_root
+		need_installed
+		case "${1:-}" in
+		"")
+			command -v sqlite3 >/dev/null || die "The sqlite3 shell is not installed: sudo apt install sqlite3"
+			warn "Changes here are live. Back up first: sudo fleetwatch backup"
+			cd / && exec runuser -u "$SVC_USER" -- sqlite3 "$DATA/ops.db"
+			;;
+		check) as_app db-check && ok "Every database passed the integrity check" ;;
+		vacuum) as_app db-vacuum && ok "Databases compacted" ;;
+		*) die "Usage: sudo fleetwatch db [check|vacuum]" ;;
+		esac
+	}
+	cmd_reset() {
+		need_root
+		need_installed
+		warn "This deletes ALL Fleetwatch data: accounts, servers, apps, logs, metrics, incidents, settings made in the dashboard."
+		warn "Agents on your VPSs lose their pairing and must be installed again."
+		confirm_name
+		lock
+		[ ! -f "$DATA/ops.db" ] || ok "Backup first: $(do_backup backup pre-reset)"
+		systemctl stop "$SVC"
+		find "$DATA" -mindepth 1 -maxdepth 1 ! -name backups -exec rm -rf {} +
+		local since
+		since="$(date '+%Y-%m-%d %H:%M:%S')"
+		systemctl start "$SVC"
+		wait_health 30 || die "Fleetwatch did not start after the reset: fleetwatch logs 50"
+		ok "All data deleted; Fleetwatch starts fresh"
+		show_setup_code "$since"
+	}
+
+	# --------------------------------------------------------------------------- users
+	show_setup_code() { # [SINCE]
+		local since="${1:-$(svc_since)}" code="" i
+		for i in $(seq 1 10); do
+			code="$(journalctl -u "$SVC" --since "$since" --no-pager -o cat 2>/dev/null | grep -o 'setup_code=[A-Z2-7-]*' | tail -n1 | cut -d= -f2)" || true
+			[ -n "$code" ] && break
+			sleep 1
+		done
+		if [ -n "$code" ]; then
+			ok "Setup code: $code"
+			echo "  Open ${PUBLIC_URL:-the dashboard}, enter it and create the owner account (or: sudo fleetwatch create-admin NAME)."
+		else
+			return 1
+		fi
+	}
+	cmd_setup_code() {
+		need_root
+		need_installed
+		if as_app users 2>/dev/null | grep -q '(no owner yet)'; then
+			show_setup_code || die "No setup code in the log since the last start; restart to get a new one: sudo fleetwatch restart"
+		else
+			ok "Setup is done: an owner account exists. Lost the password? sudo fleetwatch reset-password"
+		fi
+	}
+	cmd_unlock() {
+		need_root
+		need_installed
+		if [ $# -eq 1 ]; then
+			as_app unlock "$1"
+		else
+			echo "Sign-in lockouts (after repeated failed sign-ins) are kept in memory per address for 15 minutes."
+			confirm "Restart Fleetwatch to clear them now?"
+			restart_app
+		fi
+	}
+	cmd_admin() { # passes a users/admin command to ops-server as the service user
+		need_root
+		need_installed
+		as_app "$@"
+	}
+
+	# --------------------------------------------------------------------- maintenance
+	fix_perms() {
+		local x
+		for x in "$BIN" "$BIN.prev" "$HELPER"; do [ ! -f "$x" ] || {
+			chown root:root "$x"
+			chmod 755 "$x"
+		}; done
+		[ ! -f "$ENV_FILE" ] || env_perms "$ENV_FILE"
+		if [ -d "$DATA" ]; then
+			chown "$SVC_USER:$SVC_USER" "$DATA"
+			chmod 700 "$DATA"
+			local excl=(! -path "$BACKUPS" ! -path "$BACKUPS/*")
+			for x in $ROOT_OWNED; do excl+=(! -path "$DATA/$x"); done
+			find "$DATA" -mindepth 1 "${excl[@]}" -exec chown -h "$SVC_USER:$SVC_USER" {} +
+			find "$DATA" -mindepth 1 "${excl[@]}" ! -type l -exec chmod go-rwx {} +
+			for x in $ROOT_OWNED; do [ ! -f "$DATA/$x" ] || {
+				chown root:root "$DATA/$x"
+				chmod 644 "$DATA/$x"
+			}; done
+			[ ! -f "$DATA/secret.key" ] || chmod 600 "$DATA/secret.key"
+			if [ -d "$BACKUPS" ]; then
+				chown -R root:root "$BACKUPS"
+				chmod 700 "$BACKUPS"
+				find "$BACKUPS" -type f -exec chmod 600 {} +
+			fi
+		fi
+		for x in "$SITE" "$UNIT_DIR/$SVC.service" "$UNIT_DIR/ops-server-update.service" "$UNIT_DIR/ops-server-update.path" "$COMPLETION"; do [ ! -f "$x" ] || chmod 644 "$x"; done
+	}
+	cmd_fix_permissions() {
+		need_root
+		fix_perms
+		ok "Owners and modes reset: $BIN 755, $ENV_FILE root:$SVC_USER 640, $DATA $SVC_USER 700, backups root 700/600, $SITE 644"
+	}
+	# repair [--install]: everything the installer sets up that is safe to redo.
+	cmd_repair() {
+		need_root
+		need_installed
+		local install=0 changed=0
+		[ "${1:-}" != --install ] || install=1
+		id "$SVC_USER" >/dev/null 2>&1 || useradd --system --home "$DATA" --shell /usr/sbin/nologin "$SVC_USER"
+		install -d -o "$SVC_USER" -g "$SVC_USER" -m 0700 "$DATA"
+		[ -f "$ENV_FILE" ] || die "$ENV_FILE is missing: re-run the install command to create it"
+		fix_perms
+		write_if_changed "$UNIT_DIR/$SVC.service" "$(service_unit)" && changed=1
+		# One-click updates from the dashboard: the server drops DATA/update-request and this
+		# root unit installs that release (or syncs Caddy for status pages, or installs ffmpeg).
+		write_if_changed "$UNIT_DIR/ops-server-update.service" "[Unit]
+Description=Fleetwatch self-update (requested from the dashboard)
+
+[Service]
+Type=oneshot
+EnvironmentFile=$ENV_FILE
+ExecStart=$BIN self-update" || true
+		write_if_changed "$UNIT_DIR/ops-server-update.path" "[Unit]
+Description=Watch for update requests from the Fleetwatch dashboard
+
+[Path]
+PathExists=$DATA/update-request
+
+[Install]
+WantedBy=multi-user.target" || true
+		systemctl daemon-reload
+		systemctl enable "$SVC" >/dev/null 2>&1
+		systemctl enable --now ops-server-update.path >/dev/null 2>&1
+		ok "systemd units in place ($SVC.service, ops-server-update.path)"
+		# Timers keep their schedule; their service files follow this helper.
+		local cal
+		cal="$(timer_calendar fleetwatch-backup)"
+		if [ -n "$cal" ]; then
+			set_timer fleetwatch-backup "Fleetwatch automatic backup" "$HELPER backup --yes --auto --quiet" "$cal" 10m
+			unit_enabled fleetwatch-backup.timer || true
+		elif [ "$install" -eq 1 ]; then
+			set_timer fleetwatch-backup "Fleetwatch automatic backup" "$HELPER backup --yes --auto --quiet" "*-*-* 03:15:00" 10m
+			ok "daily backup at 03:15 (change: sudo fleetwatch backup schedule)"
+		fi
+		cal="$(timer_calendar fleetwatch-autoupdate)"
+		[ -z "$cal" ] || set_timer fleetwatch-autoupdate "Fleetwatch automatic update" "$HELPER update --yes --auto" "$cal" 1h
+		if [ -d /etc/bash_completion.d ]; then
+			cmd_completion >"$COMPLETION.fwnew" && chmod 644 "$COMPLETION.fwnew" && mv -f "$COMPLETION.fwnew" "$COMPLETION"
+			ok "bash completion in $COMPLETION"
+		fi
+		if caddy_managed; then
+			caddy_sync && ok "Caddy site $SITE serves $DOMAIN → $LISTEN" || warn "Caddy was not changed; see the message above"
+			# Status pages on their own domains: ask the root helper to write their site again.
+			if [ -s "$DATA/status-domains" ] && [ ! -f "$STATUS_SITE" ]; then
+				(cd / && runuser -u "$SVC_USER" -- sh -c 'echo caddy > "$1"' sh "$DATA/update-request") || true
+			fi
+		fi
+		if [ "$install" -eq 1 ] || [ "$changed" -eq 1 ] || ! unit_active "$SVC"; then
+			restart_app
+		else
+			ok "Fleetwatch is running"
+		fi
+	}
+	cmd_self_update() {
+		need_root
+		local tag d
+		tag="$(latest_tag)" || die "Could not find the newest release at $SOURCE"
+		d="$(tmpdir)"
+		download "$SOURCE/download/$tag/SHA256SUMS" "$d/SHA256SUMS" || die "Could not download the release's checksums"
+		if ! download "$SOURCE/download/$tag/fleetwatch" "$d/fleetwatch" 2>/dev/null; then die "$tag has no fleetwatch helper attached"; fi
+		verify_sum "$d/fleetwatch" "$d/SHA256SUMS" fleetwatch || exit 1
+		bash -n "$d/fleetwatch" || die "The downloaded helper does not parse; not installed"
+		if cmp -s "$d/fleetwatch" "$HELPER"; then
+			ok "The fleetwatch helper is up to date ($tag)"
+			return
+		fi
+		update_helper_from "$tag" "$d"
+	}
+	cmd_cleanup() {
+		need_root
+		local items=() sizes=0 f old
+		old="$(backup_files | tail -n +$((KEEP + 1)))"
+		while IFS= read -r f; do [ -z "$f" ] || items+=("$f"); done <<<"$old"
+		[ ! -f "$BIN.prev" ] || items+=("$BIN.prev")
+		for f in "$DATA"/.snapshot.* "$DATA"/.restore.* "$BACKUPS"/*.part /tmp/fleetwatch.*; do [ ! -e "$f" ] || [ "$f" = "$FW_TMP" ] || items+=("$f"); done
+		if [ "${#items[@]}" -eq 0 ]; then
+			ok "Nothing to clean up"
+			return
+		fi
+		echo "To delete:"
+		for f in "${items[@]}"; do
+			printf '  %-60s %s\n' "$f" "$(human "$(dir_size "$f")")"
+			sizes=$((sizes + $(dir_size "$f")))
+		done
+		[ ! -f "$BIN.prev" ] || echo "  (without $BIN.prev, rollback is no longer possible until the next update)"
+		confirm "Delete these ($(human "$sizes"))?"
+		rm -rf "${items[@]}"
+		ok "Freed $(human "$sizes")"
+	}
+	cmd_support_bundle() {
+		need_root
+		need_installed
+		local out="${1:-/root/fleetwatch-support-$(date +%Y%m%d-%H%M%S)}" d run
+		out="${out%.zip}"
+		out="${out%.tar.gz}"
+		d="$(tmpdir)/fleetwatch-support"
+		mkdir -p "$d"
+		run() { NO_COLOR=1 bash "$SELF" --no-color "$@" 2>&1 | mask_text || true; }
+		run status >"$d/status.txt"
+		run doctor >"$d/doctor.txt"
+		run info >"$d/info.txt"
+		run version >"$d/version.txt"
+		run disk >"$d/disk.txt"
+		run ports >"$d/ports.txt"
+		mask_env <"$ENV_FILE" >"$d/settings.txt"
+		journalctl -u "$SVC" -n 3000 --no-pager 2>&1 | mask_text >"$d/ops-server.log" || true
+		journalctl -u ops-server-update -n 300 --no-pager 2>&1 | mask_text >"$d/ops-server-update.log" || true
+		journalctl -u caddy -n 300 --no-pager 2>&1 | mask_text >"$d/caddy.log" || true
+		{
+			systemctl cat "$SVC" ops-server-update.path 2>&1 || true
+			systemctl list-timers 'fleetwatch-*' --no-pager 2>&1 || true
+		} >"$d/units.txt"
+		{
+			echo "# $SITE"
+			cat "$SITE" 2>&1 || true
+			echo "# import lines in $CADDYFILE (other sites are left out)"
+			grep -n '^import' "$CADDYFILE" 2>&1 || true
+			caddy version 2>&1 || true
+		} >"$d/caddy.txt"
+		{
+			uname -a
+			cat /etc/os-release 2>/dev/null || true
+			free -m
+			df -h
+			uptime
+		} >"$d/system.txt" 2>&1
+		if command -v zip >/dev/null; then
+			(cd "$(dirname "$d")" && zip -qr "$out.zip" fleetwatch-support)
+			out="$out.zip"
+		else
+			tar -C "$(dirname "$d")" -czf "$out.tar.gz" fleetwatch-support
+			out="$out.tar.gz"
+		fi
+		chmod 600 "$out"
+		ok "Support bundle: $out"
+		echo "  Secrets are masked, but look through it before you share it."
+	}
+	cmd_exec() {
+		need_root
+		need_installed
+		[ "${1:-}" != -- ] || shift
+		[ $# -gt 0 ] || die "Usage: sudo fleetwatch exec -- ARGS (e.g. exec -- version)"
+		as_app "$@"
+	}
+	cmd_uninstall() {
+		need_root
+		local purge=0 nobackup=0 a
+		for a; do
+			case "$a" in
+			--purge) purge=1 ;;
+			--no-backup) nobackup=1 ;;
+			*) die "Unknown uninstall option $a" ;;
+			esac
+		done
+		if [ "$purge" -eq 1 ]; then
+			warn "This removes Fleetwatch completely: the server, its data ($DATA), settings ($ENV_FILE), backups and the $SVC_USER user."
+			[ "$nobackup" -eq 1 ] || echo "  A last export (data + settings) is written to /root first."
+			confirm_name
+		else
+			confirm "Remove Fleetwatch from this machine? Data ($DATA) and settings ($ENV_FILE) are kept."
+		fi
+		lock
+		local final=""
+		if [ -f "$DATA/ops.db" ] && [ -x "$BIN" ] && [ "$nobackup" -eq 0 ]; then
+			if [ "$purge" -eq 1 ]; then
+				final="/root/fleetwatch-final-export-$(date +%Y%m%d-%H%M%S).tar.gz"
+				do_backup export "" "$final" >/dev/null
+				ok "Last export: $final"
+			else
+				ok "Backup: $(do_backup backup pre-uninstall)"
+			fi
+		fi
+		local u
+		for u in fleetwatch-autoupdate.timer fleetwatch-backup.timer ops-server-update.path "$SVC"; do systemctl disable --now "$u" >/dev/null 2>&1 || true; done
+		for u in "$SVC.service" ops-server-update.service ops-server-update.path fleetwatch-backup.service fleetwatch-backup.timer fleetwatch-autoupdate.service fleetwatch-autoupdate.timer; do rm -f "$UNIT_DIR/$u"; done
+		systemctl daemon-reload
+		systemctl reset-failed "$SVC" ops-server-update.service fleetwatch-backup.service fleetwatch-autoupdate.service >/dev/null 2>&1 || true
+		ok "Service and timers removed"
+		if [ -f "$SITE" ] || [ -f "$STATUS_SITE" ] || grep -qsE "^import ($SITE|$STATUS_SITE)\$|^# >>> fleetwatch" "$CADDYFILE"; then
+			if command -v caddy >/dev/null; then
+				local d
+				d="$(tmpdir)"
+				sed -e "\#^import $SITE\$#d" -e "\#^import $STATUS_SITE\$#d" -e '/^# >>> fleetwatch/,/^# <<< fleetwatch/d' "$CADDYFILE" >"$d/Caddyfile"
+				if caddy_apply "$CADDYFILE=$d/Caddyfile" "$SITE=" "$STATUS_SITE="; then ok "Caddy site and import lines removed; other sites untouched"; else warn "Caddy was left as it was; remove $SITE and its import line by hand"; fi
+			else
+				rm -f "$SITE" "$STATUS_SITE"
+			fi
+		fi
+		rm -f "$BIN" "$BIN.prev" "$BIN.fwnew" "$COMPLETION" "$LOCK"
+		if [ "$purge" -eq 1 ]; then
+			rm -rf "$DATA" "$ENV_FILE"
+			if id "$SVC_USER" >/dev/null 2>&1; then userdel "$SVC_USER" 2>/dev/null || true; fi
+			if getent group "$SVC_USER" >/dev/null; then groupdel "$SVC_USER" 2>/dev/null || true; fi
+			rm -f "$HELPER"
+			ok "Fleetwatch is removed completely${final:+ (the last export is $final)}"
+		else
+			rm -f "$HELPER"
+			ok "Fleetwatch is removed. Kept: $DATA and $ENV_FILE (reinstall to use them again, or remove them: install.sh --uninstall --purge)"
+		fi
+		echo "Agents on your VPSs are separate: remove each with  curl -fsSL https://<your-domain>/uninstall.sh | sudo bash"
+	}
+
+	# ------------------------------------------------------------------------ dispatch
+	load_env
+	local cmd="${1:-help}"
+	[ $# -eq 0 ] || shift
+	case "$cmd" in
+	help | -h | --help) cmd_help "$@" ;;
+	completion) cmd_completion ;;
+	status) cmd_status ;;
+	health) cmd_health ;;
+	url) [ -n "$PUBLIC_URL" ] && echo "$PUBLIC_URL" || die "No URL set (OPS_PUBLIC_URL)" ;;
+	version | --version) cmd_version ;;
+	info) cmd_info ;;
+	ports) cmd_ports ;;
+	disk) cmd_disk ;;
+	doctor) cmd_doctor ;;
+	start) cmd_start ;;
+	stop) cmd_stop ;;
+	restart) cmd_restart ;;
+	enable) cmd_enable ;;
+	disable) cmd_disable ;;
+	logs) cmd_logs "$@" ;;
+	config) cmd_config "$@" ;;
+	domain) cmd_domain "$@" ;;
+	port) cmd_port "$@" ;;
+	https) cmd_https ;;
+	firewall) cmd_firewall ;;
+	update) cmd_update "$@" ;;
+	releases) cmd_releases "$@" ;;
+	changelog) cmd_changelog "$@" ;;
+	rollback) cmd_rollback ;;
+	autoupdate) cmd_autoupdate "$@" ;;
+	backup) cmd_backup "$@" ;;
+	backups) cmd_backups ;;
+	restore) cmd_restore "$@" ;;
+	export) cmd_export "$@" ;;
+	import) cmd_import "$@" ;;
+	db) cmd_db "$@" ;;
+	reset) cmd_reset ;;
+	setup-code) cmd_setup_code ;;
+	create-admin | reset-password | reset-2fa | users | sessions | logout-all | audit) cmd_admin "$cmd" "$@" ;;
+	unlock) cmd_unlock "$@" ;;
+	cleanup) cmd_cleanup ;;
+	fix-permissions) cmd_fix_permissions ;;
+	repair) cmd_repair "$@" ;;
+	self-update) cmd_self_update ;;
+	support-bundle) cmd_support_bundle "$@" ;;
+	exec) cmd_exec "$@" ;;
+	uninstall) cmd_uninstall "$@" ;;
+	*) die "Unknown command: $cmd. See: $APP help" ;;
+	esac
+}
+
+main "$@"

@@ -71,17 +71,34 @@ import (
 // version is set at build time with -ldflags "-X main.version=...".
 var version = "dev"
 
-const usage = `usage: ops-server <command>
+const usage = `usage: ops-server [--env FILE] <command>
+
+  --env FILE      read KEY=VALUE settings from FILE first (e.g. /etc/ops-server.env);
+                  variables already set in the environment win
 
 commands:
   serve           run the server (default)
   hash-password   print an argon2id hash for ADMIN_PASSWORD_HASH
   reset-admin     set a new admin password, disable 2FA, sign out all sessions
   backup FILE     write a consistent copy of the database to FILE (safe while serving)
-  caddy-config DOMAIN  print the Caddy site block (deploy/fleetwatch.caddy) for DOMAIN
+  snapshot DIR    write consistent copies of every database in the data directory to DIR
+  caddy-config DOMAIN [UPSTREAM]  print the Caddy site block (deploy/fleetwatch.caddy)
+                  for DOMAIN, proxying to UPSTREAM (default OPS_LISTEN)
   self-update     install the release requested from the dashboard (run by
                   ops-server-update.service as root; not meant to be run by hand)
   version         print the version
+
+admin (run as the service user, safe while the server runs):
+  create-admin USERNAME      create the owner account (password from stdin/prompt)
+  reset-password [USERNAME]  new password for the owner or a member; signs them out
+  reset-2fa [USERNAME]       turn 2FA off for the owner or a member; signs them out
+  unlock USERNAME            re-enable a disabled team member
+  users                      list the owner and team members
+  sessions                   list signed-in sessions
+  logout-all                 sign out every session
+  audit [N]                  the N newest security events (default 30)
+  db-check                   SQLite integrity check of every database
+  db-vacuum                  compact every database
 
 environment:
   OPS_LISTEN           listen address (default 127.0.0.1:8090)
@@ -97,9 +114,23 @@ environment:
 `
 
 func main() {
+	if len(os.Args) > 2 && os.Args[1] == "--env" {
+		if err := loadEnvFile(os.Args[2]); err != nil {
+			fmt.Fprintln(os.Stderr, "ops-server:", err)
+			os.Exit(1)
+		}
+		os.Args = append(os.Args[:1], os.Args[3:]...)
+	}
 	cmd := "serve"
 	if len(os.Args) > 1 {
 		cmd = os.Args[1]
+	}
+	if run, ok := adminCommands[cmd]; ok {
+		if err := run(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			os.Exit(1)
+		}
+		return
 	}
 	var err error
 	switch cmd {
@@ -155,10 +186,14 @@ func openStore() (*sql.DB, *auth.Service, *secret.Box, error) {
 }
 
 func caddyConfig(args []string) error {
-	if len(args) != 1 {
-		return errors.New("usage: ops-server caddy-config DOMAIN")
+	if len(args) != 1 && len(args) != 2 {
+		return errors.New("usage: ops-server caddy-config DOMAIN [UPSTREAM]")
 	}
-	site, err := deploy.CaddySite(args[0])
+	upstream := env("OPS_LISTEN", "")
+	if len(args) == 2 {
+		upstream = args[1]
+	}
+	site, err := deploy.CaddySite(args[0], upstream)
 	if err == nil {
 		fmt.Print(site)
 	}

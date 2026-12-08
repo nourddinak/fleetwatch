@@ -47,7 +47,7 @@ sudo useradd --system --home /var/lib/ops-server --shell /usr/sbin/nologin ops
 sudo install -d -o ops -g ops -m 0700 /var/lib/ops-server
 ```
 
-Write `/etc/ops-server.env` (mode 0600, owned by root):
+Write `/etc/ops-server.env` (owner `root`, group `ops`, mode 0640, so `fleetwatch` commands can run as the `ops` user):
 
 ```bash
 OPS_DATA_DIR=/var/lib/ops-server
@@ -95,7 +95,7 @@ For automated deployments, you can create the admin from the environment instead
 1. Run `ops-server hash-password`. It asks for the password twice and prints an argon2id hash.
 2. Add `ADMIN_USERNAME=admin` and `ADMIN_PASSWORD_HASH='<hash>'` to the env file. Use single quotes, because the hash contains `$`.
 
-These two variables are read on first start only. To change the password later, use the dashboard (Settings → Account) or `ops-server reset-admin` (see [Operations](operations.md#locked-out)).
+These two variables are read on first start only. To change the password later, use the dashboard (Settings → Account) or `sudo fleetwatch reset-password` (see [Operations](operations.md#locked-out)).
 
 ### Environment variables
 

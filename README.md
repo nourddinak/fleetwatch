@@ -64,6 +64,10 @@ Your apps show up under Discoveries a few seconds later.
   curl -fsSL https://raw.githubusercontent.com/nourddinak/fleetwatch/main/scripts/install-server.sh | sudo bash -s -- --uninstall
   ```
 
+## Manage your server
+
+The installer adds a `fleetwatch` command for everything on the server: `fleetwatch status`, `sudo fleetwatch doctor`, `fleetwatch logs`, `sudo fleetwatch backup`, `sudo fleetwatch update`, `sudo fleetwatch restore FILE` and more. Run `fleetwatch help`, or see every command with examples in [COMMANDS.md](COMMANDS.md).
+
 ## Documentation
 
 - [Install](docs/install.md): installer options, manual install, Caddy, environment variables, agent configuration.

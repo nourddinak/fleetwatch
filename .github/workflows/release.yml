@@ -3,6 +3,7 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+    paths-ignore: ["**.md"]
 
 permissions:
   contents: write
@@ -25,15 +26,9 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             tag="${GITHUB_REF_NAME}"
           else
+            # MAJOR.MINOR from the VERSION file, the patch is this workflow's run number.
             tag="$(git tag --points-at HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1 || true)"
-            if [[ -z "$tag" ]]; then
-              last="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1)"
-              if [[ "$last" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
-                tag="v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
-              else
-                tag="v0.1.0"
-              fi
-            fi
+            [[ -n "$tag" ]] || tag="v$(tr -d '[:space:]' < VERSION).${GITHUB_RUN_NUMBER}"
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
@@ -56,9 +51,19 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: web/package-lock.json
+      - name: Test
+        run: |
+          (cd web && npm ci && npm run build)
+          go test ./...
+          bash -n scripts/install-server.sh scripts/fleetwatch
       - name: Build
         shell: pwsh
-        run: ./scripts/build.ps1 -Version "${{ steps.ver.outputs.version }}" -Release
+        run: ./scripts/build.ps1 -Version "${{ steps.ver.outputs.version }}" -SkipWeb -Release
+      - name: Add the installer and the fleetwatch helper
+        run: |
+          sed 's/^FW_VERSION="dev"/FW_VERSION="${{ steps.ver.outputs.tag }}"/' scripts/fleetwatch > bin/fleetwatch
+          cp scripts/install-server.sh bin/install.sh
+          cd bin && sha256sum ops-server-linux-amd64 ops-server-linux-arm64 fleetwatch install.sh > SHA256SUMS
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -68,7 +73,7 @@ jobs:
             echo "Release $TAG already exists; skipping."
             exit 0
           fi
-          gh release create "$TAG" bin/ops-server-linux-amd64 bin/ops-server-linux-arm64 bin/SHA256SUMS --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+          gh release create "$TAG" bin/ops-server-linux-amd64 bin/ops-server-linux-arm64 bin/fleetwatch bin/install.sh bin/SHA256SUMS --target "$GITHUB_SHA" --title "$TAG" --generate-notes
       # Keep the release list short: only the newest 5 releases stay (their git tags remain).
       - name: Prune old releases
         env:

@@ -4,24 +4,17 @@ The examples assume the layout from [Install](install.md): the data directory is
 
 ## Backups
 
-Everything lives in two files: `ops.db` and the secret key. You can take a backup while the server is running:
+Everything lives in the data directory: `ops.db`, `whatsapp.db` and the secret key. The `fleetwatch` command backs it up while the server runs (databases are copied with SQLite's `VACUUM INTO`, so the copy is consistent):
 
 ```bash
-sudo -u ops OPS_DATA_DIR=/var/lib/ops-server ops-server backup /var/lib/ops-server/backup-$(date +%F).db
+sudo fleetwatch backup                  # /var/lib/ops-server/backups/fleetwatch-backup-DATE.tar.gz
+sudo fleetwatch backups                 # list them
+sudo fleetwatch restore fleetwatch-backup-20261208-031500.tar.gz
 ```
 
-This writes a consistent copy with SQLite's `VACUUM INTO`, mode 0600. It refuses to overwrite an existing file. Copy that file off the host, together with `secret.key`, or keep your `OPS_SECRET_KEY` somewhere safe.
+The installer turns on a daily backup at 03:15 that keeps the newest 14 (`sudo fleetwatch backup schedule`, `FLEETWATCH_BACKUP_KEEP`). `restore` backs up the current data first. Copy backups off the host too. They include `secret.key`, but not `/etc/ops-server.env`: if you set `OPS_SECRET_KEY` there, keep it safe, or use `sudo fleetwatch export FILE`, which includes the settings and moves to a new server with `sudo fleetwatch import FILE`.
 
 Never copy `ops.db` alone while the server runs. In WAL mode, recent writes live in `ops.db-wal`.
-
-To restore:
-
-```bash
-sudo systemctl stop ops-server
-sudo -u ops cp backup-2026-10-15.db /var/lib/ops-server/ops.db
-sudo -u ops rm -f /var/lib/ops-server/ops.db-wal /var/lib/ops-server/ops.db-shm
-sudo systemctl start ops-server
-```
 
 Agents keep their credentials, so they reconnect on their own. Logs are buffered on each agent while the server is down; the buffer holds up to 50,000 lines or 32 MB per VPS.
 
@@ -58,7 +51,7 @@ If anything fails, nothing is replaced and the error shows under Settings → Sy
 - **Older installs:** installs from before v0.9.3 lack the two helper units; re-run the install command once.
 - **Turning it off:** set `OPS_UPDATE_SOURCE=off` to stop the checks.
 
-**Central server, by hand:** take a backup first. Then re-run the [install command](install.md#quick-install), or replace `/usr/local/bin/ops-server` yourself and run `sudo systemctl restart ops-server`. Database migrations run automatically on start.
+**Central server, from the shell:** `sudo fleetwatch update` (or `update vX.Y.Z`) checks the SHA-256, backs up, swaps the binary and restarts. If the new version does not answer its health check within 30 s, the previous one is put back by itself. `sudo fleetwatch rollback` returns to the version before the last update, and `sudo fleetwatch autoupdate on` updates nightly. Re-running the [install command](install.md#quick-install) also upgrades. Database migrations run automatically on start.
 
 **Agents:** each `ops-server` build carries the matching agent binaries.
 
@@ -76,7 +69,8 @@ If anything fails, nothing is replaced and the error shows under Settings → Sy
 - **Network:** only Caddy listens publicly. Agents connect out over WSS, so no inbound port is needed on monitored VPSs.
 - **Admin login:**
   - Passwords use argon2id. Sessions are random 32-byte cookies; only their SHA-256 is stored.
-  - Cookies are HttpOnly, Secure and SameSite=Strict, with idle and absolute expiry.
+  - Cookies are HttpOnly, Secure and SameSite=Strict, with idle and absolute expiry (7 days).
+  - "Keep me signed in for 30 days" on the sign-in page makes that one session last 30 days with no idle timeout. Signing out, `sudo fleetwatch logout-all` and a password reset still end it.
   - Every state-changing request needs a matching `Origin`.
   - After 5 failed logins (configurable to 3–20), an IP is locked out for 15 minutes.
   - Optional TOTP 2FA with recovery codes.
@@ -103,10 +97,11 @@ If anything fails, nothing is replaced and the error shows under Settings → Sy
 **Lost the password or the 2FA device:**
 
 ```bash
-sudo -u ops OPS_DATA_DIR=/var/lib/ops-server ops-server reset-admin
+sudo fleetwatch reset-password          # the owner; add a username for a team member
+sudo fleetwatch reset-2fa               # lost the 2FA device
 ```
 
-This sets a new password, turns 2FA off and signs out every session. If you use `OPS_SECRET_KEY`, pass it as well.
+Both sign that person out. `sudo fleetwatch unlock NAME` re-enables a disabled team member; `sudo fleetwatch doctor` checks everything else.
 
 **TOTP codes are always rejected:** check the clock on the server and on the phone (`timedatectl`).
 
@@ -277,4 +272,4 @@ The receiver should answer with a 2xx status; anything else counts as a failed d
 
 ### Disk use
 
-Settings → Logs and Settings → Metrics show the estimated storage. SQLite reuses freed pages, so the file does not shrink after pruning. Run `ops-server backup`, then restore the copy, to compact it.
+Settings → Logs and Settings → Metrics show the estimated storage. SQLite reuses freed pages, so the file does not shrink after pruning. Run `sudo fleetwatch db vacuum` to compact it.
